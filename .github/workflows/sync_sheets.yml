@@ -1,0 +1,78 @@
+name: Sync Tally Supabase to Google Sheets
+
+on:
+  schedule:
+    # Runs automatically every 10 minutes in the cloud ($0/month)
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: "Force full refresh ignoring alter_id change-detection checkpoint"
+        required: false
+        default: false
+        type: boolean
+      company:
+        description: "Optional single company name to sync (leave blank for all)"
+        required: false
+        default: ""
+        type: string
+
+# Prevent overlapping scheduled runs
+concurrency:
+  group: tally-supabase-sheets-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore change-detection state checkpoint
+        uses: actions/cache/restore@v4
+        with:
+          path: .sync_state.json
+          key: tally-sheets-state-${{ github.run_id }}
+          restore-keys: |
+            tally-sheets-state-
+
+      - name: Run read-only Supabase -> Google Sheets sync (--once)
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SHEETS_CONFIG_YAML: ${{ secrets.SHEETS_CONFIG_YAML }}
+          STATE_FILE: .sync_state.json
+          LOG_LEVEL: INFO
+          INPUT_FORCE_SYNC: ${{ github.event.inputs.force_sync }}
+          INPUT_COMPANY: ${{ github.event.inputs.company }}
+        run: |
+          ARGS=(--once)
+          if [ "${INPUT_FORCE_SYNC}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          if [ -n "${INPUT_COMPANY}" ]; then
+            ARGS+=(--company "${INPUT_COMPANY}")
+          fi
+          python sync.py "${ARGS[@]}"
+
+      - name: Save updated change-detection state checkpoint
+        if: always() && hashFiles('.sync_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .sync_state.json
+          key: tally-sheets-state-${{ github.run_id }}

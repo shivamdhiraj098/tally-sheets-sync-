@@ -1,0 +1,35 @@
+# ====================================================================
+# Company -> Google Sheet Mapping Configuration
+# Copy this file to sheets_config.yaml and replace the Google Sheet IDs.
+#
+# How to find a Google Sheet ID:
+#   From URL: https://docs.google.com/spreadsheets/d/<THIS_IS_THE_SHEET_ID>/edit
+#
+# IMPORTANT: Share every Google Sheet below as "Editor" with the
+# `client_email` inside your Google Service Account JSON file!
+# ====================================================================
+
+# Optional: Master Consolidated Google Sheet summarizing all companies side-by-side.
+# Leave blank or remove if you only want per-company sheets.
+master_sheet_id: ""
+
+# Optional global settings
+settings:
+  # Default chunk size for very large "All Entries" tabs (safe under Google 10MB payload limit)
+  entries_chunk_size: 15000
+  # Include Credit Note & Debit Note rows in Sales & Purchase register (default: true)
+  include_credit_debit_notes: true
+  # Default number of rows to pre-provision on Party Ledger tab
+  party_ledger_min_rows: 200
+
+# Map each exact Tally company name (from Supabase `companies.name`) to its Google Sheet ID.
+# You can use either simple `company_name: sheet_id` syntax or expanded object syntax.
+companies:
+  "Kushal Agro Industries (2026-2027)": "REPLACE_WITH_GOOGLE_SHEET_ID_1"
+
+  # Example with optional custom Financial Year window or display label:
+  # "Second Company Pvt Ltd (2026-2027)":
+  #   sheet_id: "REPLACE_WITH_GOOGLE_SHEET_ID_2"
+  #   enabled: true
+  #   fy_start: "2026-04-01"
+  #   fy_end: "2027-03-31"
