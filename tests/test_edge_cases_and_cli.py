@@ -227,3 +227,23 @@ def test_cli_verify_only_and_once_exit_codes(tmp_path: Path, monkeypatch):
     # 5. Missing config file returns exit code 2
     rc_bad = cli.main(["--once", "--config", str(tmp_path / "does_not_exist.yaml")])
     assert rc_bad == 2
+
+
+def test_health_endpoint_for_render():
+    import urllib.request
+    from tally_sheets_sync.health import HealthStatus, start_health_server
+
+    status = HealthStatus(interval_seconds=60)
+    status.update(cycles=3, last_cycle_ist="2026-12-04 15:35:00 IST", synced=1, skipped=0, errors=0)
+    server = start_health_server(0, status)
+    try:
+        port = server.server_address[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["status"] == "ok"
+            assert body["interval_seconds"] == 60
+            assert body["cycles"] == 3
+    finally:
+        server.shutdown()
+        server.server_close()

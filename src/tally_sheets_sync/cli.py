@@ -12,6 +12,7 @@ from typing import Sequence
 from .config import ConfigError, load_app_config
 from .db import create_readonly_engine
 from .extractor import IST
+from .health import HealthStatus, start_health_server
 from .orchestrator import SyncOrchestrator, SyncRunReport, VerifyReport
 from .sheets_writer import GoogleSheetsWriter, create_gspread_client
 from .state_store import SyncStateStore
@@ -92,6 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("LOG_LEVEL", "INFO"),
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging verbosity (default: INFO).",
+    )
+    parser.add_argument(
+        "--health-port",
+        type=int,
+        default=None,
+        help="Optional HTTP /health port for cloud platforms like Render (auto-reads $PORT in --loop mode).",
     )
     return parser
 
@@ -192,11 +199,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.loop:
             interval = args.interval or config.settings.sync_interval_seconds
-            orchestrator.run_loop(
-                interval_seconds=interval,
-                force_first=args.force,
-                only_company=args.company,
-            )
+            port_env = (os.environ.get("PORT") or "").strip()
+            health_port = args.health_port if args.health_port is not None else (int(port_env) if port_env else None)
+            health_status: HealthStatus | None = None
+            health_server = None
+            if health_port:
+                health_status = HealthStatus(interval_seconds=interval)
+                health_server = start_health_server(health_port, health_status)
+            try:
+                orchestrator.run_loop(
+                    interval_seconds=interval,
+                    force_first=args.force,
+                    only_company=args.company,
+                    health_status=health_status,
+                )
+            finally:
+                if health_server is not None:
+                    health_server.shutdown()
+                    health_server.server_close()
             return 0
 
         # Default: --once

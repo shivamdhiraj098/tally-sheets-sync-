@@ -14,6 +14,7 @@ from sqlalchemy import Engine
 from .config import AppConfig, CompanySheetMapping
 from .db import verify_readonly_database
 from .extractor import extract_company_snapshot, fetch_companies, format_ist, now_ist
+from .health import HealthStatus
 from .models import CompanyAccountingSnapshot, CompanyMetadata
 from .sheets_writer import GoogleSheetsWriter, SheetSyncStats
 from .state_store import SyncStateStore
@@ -357,6 +358,7 @@ class SyncOrchestrator:
         interval_seconds: int = 300,
         force_first: bool = False,
         only_company: str | None = None,
+        health_status: HealthStatus | None = None,
     ) -> None:
         """Continuously poll Supabase and sync changed companies every `interval_seconds`."""
         stop_event = threading.Event()
@@ -399,8 +401,25 @@ class SyncOrchestrator:
                         report.master_status,
                         report.total_api_calls,
                     )
+                    if health_status is not None:
+                        health_status.update(
+                            cycles=cycle,
+                            last_cycle_ist=report.finished_at_ist,
+                            synced=synced,
+                            skipped=skipped,
+                            errors=errored + (1 if report.master_status == "ERROR" else 0),
+                        )
                 except Exception as exc:
                     logger.exception("Unhandled error in sync cycle #%d: %s", cycle, exc)
+                    if health_status is not None:
+                        health_status.update(
+                            cycles=cycle,
+                            last_cycle_ist=format_ist(now_ist()),
+                            synced=0,
+                            skipped=0,
+                            errors=1,
+                            error_message=str(exc),
+                        )
 
                 stop_event.wait(timeout=interval_seconds)
         finally:
