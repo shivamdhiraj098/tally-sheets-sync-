@@ -18,7 +18,7 @@ from .models import CompanyMetadata
 
 @dataclass(frozen=True)
 class CompanyCheckpoint:
-    """Last successfully pushed alter IDs for a company."""
+    """Last successfully pushed alter IDs and deletion-reconcile markers for a company."""
 
     company_id: int
     guid: str
@@ -26,6 +26,9 @@ class CompanyCheckpoint:
     last_vch_alter_id: int
     sheet_id: str
     last_synced_at_ist: str = ""
+    last_reconcile_at: str = ""
+    active_voucher_count: int = -1
+    deleted_voucher_count: int = -1
 
 
 class SyncStateStore:
@@ -59,6 +62,10 @@ class SyncStateStore:
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, self.path)
 
+    @staticmethod
+    def _reconcile_str(company: CompanyMetadata) -> str:
+        return company.last_reconcile_at.isoformat() if company.last_reconcile_at is not None else ""
+
     def get_company(self, company_name: str) -> CompanyCheckpoint | None:
         raw = self._data["companies"].get(company_name)
         if not isinstance(raw, dict):
@@ -70,10 +77,13 @@ class SyncStateStore:
             last_vch_alter_id=int(raw.get("last_vch_alter_id", -1)),
             sheet_id=str(raw.get("sheet_id", "")),
             last_synced_at_ist=str(raw.get("last_synced_at_ist", "")),
+            last_reconcile_at=str(raw.get("last_reconcile_at", "")),
+            active_voucher_count=int(raw.get("active_voucher_count", -1)),
+            deleted_voucher_count=int(raw.get("deleted_voucher_count", -1)),
         )
 
     def has_company_changed(self, company: CompanyMetadata, sheet_id: str) -> bool:
-        """Return True if master/voucher alter IDs or target sheet_id changed since last push."""
+        """Return True if alter IDs, reconcile timestamp, voucher counts, or sheet_id changed."""
         prev = self.get_company(company.name)
         if prev is None:
             return True
@@ -84,6 +94,12 @@ class SyncStateStore:
         if prev.last_mst_alter_id != company.last_mst_alter_id:
             return True
         if prev.last_vch_alter_id != company.last_vch_alter_id:
+            return True
+        if prev.last_reconcile_at != self._reconcile_str(company):
+            return True
+        if prev.active_voucher_count != company.active_voucher_count:
+            return True
+        if prev.deleted_voucher_count != company.deleted_voucher_count:
             return True
         return False
 
@@ -98,6 +114,9 @@ class SyncStateStore:
             "guid": company.guid,
             "last_mst_alter_id": company.last_mst_alter_id,
             "last_vch_alter_id": company.last_vch_alter_id,
+            "last_reconcile_at": self._reconcile_str(company),
+            "active_voucher_count": company.active_voucher_count,
+            "deleted_voucher_count": company.deleted_voucher_count,
             "sheet_id": sheet_id,
             "last_synced_at_ist": synced_at_ist,
         }
@@ -110,7 +129,11 @@ class SyncStateStore:
     ) -> str:
         parts = [f"master:{master_sheet_id}"]
         for c in sorted(companies, key=lambda x: x.name):
-            parts.append(f"{c.name}|{c.id}|{c.last_mst_alter_id}|{c.last_vch_alter_id}")
+            rec = c.last_reconcile_at.isoformat() if c.last_reconcile_at is not None else ""
+            parts.append(
+                f"{c.name}|{c.id}|{c.last_mst_alter_id}|{c.last_vch_alter_id}|"
+                f"{rec}|{c.active_voucher_count}|{c.deleted_voucher_count}"
+            )
         return hashlib.sha256(";".join(parts).encode("utf-8")).hexdigest()
 
     def has_master_changed(

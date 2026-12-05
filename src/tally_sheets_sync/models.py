@@ -25,6 +25,9 @@ class CompanyMetadata:
     last_vch_alter_id: int
     last_sync_at: datetime | None
     is_active: bool
+    last_reconcile_at: datetime | None = None
+    active_voucher_count: int = 0
+    deleted_voucher_count: int = 0
 
 
 @dataclass(frozen=True)

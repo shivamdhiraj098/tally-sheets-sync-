@@ -99,3 +99,31 @@ def test_smart_change_detection_skips_with_zero_api_calls(tally_db, tmp_path: Pa
     r6 = orch_restarted.run_once(force=True)
     assert r6.results[0].status == "SYNCED"
     assert r6.master_status == "SYNCED"
+
+    # Run 7: Pure deletion reconcile (voucher marked is_deleted=TRUE WITHOUT bumping alter_id!)
+    # Must immediately trigger a sync and remove the deleted voucher from Sheets!
+    with seed_engine.begin() as conn:
+        conn.execute(text("UPDATE vouchers SET is_deleted = TRUE WHERE id = 2"))
+
+    r7 = orch_restarted.run_once()
+    assert r7.results[0].status == "SYNCED"
+    assert r7.master_status == "SYNCED"
+
+    # Run 8: After syncing the deletion, next unchanged cycle skips with 0 API calls again!
+    r8 = orch_restarted.run_once()
+    assert r8.results[0].status == "SKIPPED"
+    assert r8.master_status == "SKIPPED"
+    assert r8.total_api_calls == 0
+
+    # Run 9: Updating `last_reconcile_at` (when column exists, as in live Supabase) triggers sync even if counts/alter_ids match!
+    with seed_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE companies ADD COLUMN last_reconcile_at TIMESTAMP"))
+        conn.execute(text("UPDATE companies SET last_reconcile_at = '2026-12-05 10:15:00' WHERE id = 1"))
+    r9 = orch_restarted.run_once()
+    assert r9.results[0].status == "SYNCED"
+    assert r9.master_status == "SYNCED"
+
+    # Run 10: Unchanged after reconcile timestamp sync -> skips with 0 API calls!
+    r10 = orch_restarted.run_once()
+    assert r10.results[0].status == "SKIPPED"
+    assert r10.total_api_calls == 0

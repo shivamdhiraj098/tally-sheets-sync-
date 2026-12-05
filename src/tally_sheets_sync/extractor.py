@@ -153,24 +153,39 @@ def format_items_summary(inv_rows: list[dict[str, Any]]) -> str:
 
 
 def fetch_companies(engine: Engine) -> list[CompanyMetadata]:
-    """Fetch lightweight company metadata for smart change detection (1 SELECT query)."""
-    sql = text(
-        """
-        SELECT id, guid, name, formal_name, books_from, currency_symbol,
-               gstin, state, last_mst_alter_id, last_vch_alter_id,
-               last_sync_at, is_active
-        FROM companies
-        ORDER BY id
-        """
-    )
+    """Fetch lightweight company metadata + active/deleted voucher counts for change detection.
+
+    Watches `last_mst_alter_id`, `last_vch_alter_id`, optional `last_reconcile_at`,
+    and active/deleted voucher counts so pure Tally deletion reconciles are detected
+    even when alter IDs do not change.
+    """
     with readonly_connection(engine) as conn:
-        rows = conn.execute(sql).mappings().all()
+        rows = conn.execute(text("SELECT * FROM companies ORDER BY id")).mappings().all()
+
+        vch_stats_rows = conn.execute(
+            text(
+                """
+                SELECT company_id,
+                       COALESCE(SUM(CASE WHEN is_deleted = FALSE AND is_cancelled = FALSE AND is_optional = FALSE THEN 1 ELSE 0 END), 0) AS active_vch,
+                       COALESCE(SUM(CASE WHEN is_deleted = TRUE THEN 1 ELSE 0 END), 0) AS deleted_vch
+                FROM vouchers
+                GROUP BY company_id
+                """
+            )
+        ).mappings().all()
+
+    vch_stats_by_cid: dict[int, tuple[int, int]] = {
+        int(r["company_id"]): (int(r["active_vch"] or 0), int(r["deleted_vch"] or 0))
+        for r in vch_stats_rows
+    }
 
     result: list[CompanyMetadata] = []
     for r in rows:
+        cid = int(r["id"])
+        active_cnt, deleted_cnt = vch_stats_by_cid.get(cid, (0, 0))
         result.append(
             CompanyMetadata(
-                id=int(r["id"]),
+                id=cid,
                 guid=str(r["guid"] or ""),
                 name=str(r["name"] or ""),
                 formal_name=str(r["formal_name"] or r["name"] or ""),
@@ -182,6 +197,9 @@ def fetch_companies(engine: Engine) -> list[CompanyMetadata]:
                 last_vch_alter_id=int(r["last_vch_alter_id"] or 0),
                 last_sync_at=_to_datetime(r["last_sync_at"]),
                 is_active=bool(r["is_active"]) if r["is_active"] is not None else True,
+                last_reconcile_at=_to_datetime(r.get("last_reconcile_at")),
+                active_voucher_count=active_cnt,
+                deleted_voucher_count=deleted_cnt,
             )
         )
     return result
