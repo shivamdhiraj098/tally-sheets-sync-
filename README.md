@@ -1,6 +1,8 @@
-# TallyPrime (Supabase) → Live Google Sheets Automation (\$0/Month)
+ TallyPrime (Supabase) → Live Google Sheets Automation (\$0/Month)
 
 A standalone, strictly **READ-ONLY** Python service that automatically syncs multi-company **TallyPrime** accounting data from your existing **Supabase PostgreSQL** database into executive, auto-formatted, live-updating **Google Sheets** using the free Google Sheets API v4.
+
+( all the tally data in google sheet ) 
 
 > **Safety First**
 > - **Zero TallyPrime connection**: Never connects to Tally or polls port `9000`. Your existing Tally → Supabase sync and Telegram bot continue running completely untouched.
