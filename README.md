@@ -1,12 +1,13 @@
 # TallyPrime (Supabase) → Live Google Sheets Automation (\$0/Month)
 
-A standalone, strictly **READ-ONLY** Python service that automatically syncs multi-company **TallyPrime** accounting data from your existing **Supabase PostgreSQL** database into executive, auto-formatted, live-updating **Google Sheets** using the free Google Sheets API v4.
+A production-ready, strictly **READ-ONLY** Python data pipeline that automatically syncs multi-company **TallyPrime** accounting data from **Supabase PostgreSQL** into executive, auto-formatted, live-updating **Google Sheets** every **60 seconds** at **\$0/month**.
 
-> **Safety First**
-> - **Zero TallyPrime connection**: Never connects to Tally or polls port `9000`. Your existing Tally → Supabase sync and Telegram bot continue running completely untouched.
-> - **Strictly READ-ONLY Supabase access**: Enforced at **both** the Python SQLAlchemy query guard (`ReadOnlyViolationError` blocks every non-`SELECT` statement) and PostgreSQL transaction level (`SET TRANSACTION READ ONLY` + rollback-only sessions).
-> - **PgBouncer & Supabase Pooler ready**: Automatically rewrites `postgres://` / `postgresql://` → `postgresql+psycopg://`, strips `?pgbouncer=true`, enforces `sslmode=require`, and sets `prepare_threshold=None`.
-> - **Zero wasted API calls**: Checks `companies.last_mst_alter_id` and `companies.last_vch_alter_id` first — if nothing changed in Tally, **zero** Google Sheets calls are made.
+### Key Highlights
+- **Strictly Read-Only & Safe:** Zero TallyPrime / port `9000` connection. Enforces read-only access at both the SQLAlchemy query guard (`ReadOnlyViolationError` blocks every non-`SELECT` statement) and PostgreSQL transaction level (`SET TRANSACTION READ ONLY`), with PgBouncer/Supabase pooler support.
+- **Exact TallyPrime Accounting Math:** Fixed-point `Decimal` engine handling Tally Dr/Cr signs, Indian FY (Apr–Mar), bill-wise & FIFO debtor ageing (`0-30d`, `31-60d`, `61-90d`, `90+d`), per-account Cash/Bank/OD running balances, and a tallied Trading, P&L & Balance Sheet (`₹0.00` diff check).
+- **Zero-Bloat 8-Tab Architecture:** Builds `Dashboard`, `Debtors (Receivables)`, an interactive `Party Ledger` (powered by native `=FILTER`, `=SUMIF`, `=SCAN` formulas + dropdown validation), `Cash & Bank Book`, `Creditors (Payables)`, `Sales & Purchase`, `P&L & Balance Sheet`, and `All Entries` — plus an optional Master Consolidated workbook.
+- **Smart Change Detection & Batching:** Tracks `last_mst_alter_id`, `last_vch_alter_id`, `last_reconcile_at`, and voucher counts to skip unchanged runs with **0** Google Sheets API calls, and updates 20,000+ row workbooks in **<10** batched API calls.
+- **Cloud & Local Ready:** Deployable on **Render** (60s `--loop` + `/health` endpoint), **GitHub Actions** (cron), or **Windows Task Scheduler**, backed by **36 automated `pytest` tests**.
 
 ---
 
