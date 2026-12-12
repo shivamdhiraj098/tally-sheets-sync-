@@ -1,4 +1,4 @@
-# TallyPrime (Supabase) → Live Google Sheets Automation (\$0/Month)
+ TallyPrime (Supabase) → Live Google Sheets Automation (\$0/Month)
 
 A production-ready, strictly **READ-ONLY** Python data pipeline that automatically syncs multi-company **TallyPrime** accounting data from **Supabase PostgreSQL** into executive, auto-formatted, live-updating **Google Sheets** every **60 seconds** at **\$0/month**.
 
