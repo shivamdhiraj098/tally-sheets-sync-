@@ -333,28 +333,106 @@ def _set_row_height_req(sheet_id: int, row_0: int, px: int) -> dict[str, Any]:
     }
 
 
+PROTECTED_RANGE_PREFIX = "Tally Auto-Sync:"
+REMARKS_EDITABLE_BG = _hex_rgb("#FFFBEB")  # Subtle soft cream highlight showing editable Remarks column
+
+
+def _unprotected_ranges_for_tab(sid: int, tab: TabPayload) -> list[dict[str, Any]]:
+    """Return 0-based GridRanges that colleagues ARE allowed to edit (ONLY Remarks & Party Ledger!B3)."""
+    kind = tab.meta.get("kind", "")
+    if kind == "debtors":
+        data_end = int(tab.meta.get("data_end_row") or 2)
+        return [_grid_range(sid, 1, data_end, 12, 13)]  # Col M: Remarks
+    if kind == "bills_receivable":
+        gt_row = tab.meta.get("grand_total_row")
+        end_row = (int(gt_row) - 1) if gt_row else len(tab.rows)
+        if end_row <= 2:
+            return []
+        return [_grid_range(sid, 2, end_row, 6, 7)]  # Col G: Remarks / Follow-up
+    if kind == "party_ledger":
+        return [_grid_range(sid, 2, 3, 1, 2)]  # Cell B3: Interactive Party Selector Dropdown ONLY
+    if kind == "cash_bank":
+        ranges: list[dict[str, Any]] = []
+        acct_start = int(tab.meta.get("acct_start_row") or 3)
+        acct_end = int(tab.meta.get("acct_end_row") or 3)
+        if acct_end >= acct_start:
+            ranges.append(_grid_range(sid, acct_start - 1, acct_end, 10, 11))  # Col K: Account Remarks
+        reg_start = int(tab.meta.get("register_start_row") or 0)
+        reg_end = int(tab.meta.get("register_end_row") or 0)
+        if reg_start > 0 and reg_end >= reg_start:
+            ranges.append(_grid_range(sid, reg_start - 1, reg_end, 10, 11))  # Col K: Entry Remarks
+        return ranges
+    if kind == "creditors":
+        data_end = int(tab.meta.get("data_end_row") or 2)
+        return [_grid_range(sid, 1, data_end, 6, 7)]  # Col G: Remarks
+    if kind == "sales_purchase":
+        data_end = int(tab.meta.get("data_end_row") or 2)
+        return [_grid_range(sid, 1, data_end, 7, 8)]  # Col H: Remarks
+    if kind == "all_entries":
+        data_end = int(tab.meta.get("data_end_row") or 2)
+        return [_grid_range(sid, 1, data_end, 11, 12)]  # Col L: Remarks
+    # Dashboard, P&L & Balance Sheet, and Master Consolidated tabs are 100% locked
+    return []
+
+
+def _build_protection_request(
+    sid: int,
+    tab: TabPayload,
+    service_account_email: str | None,
+) -> dict[str, Any]:
+    """Lock the entire worksheet to Tally Auto-Sync, leaving ONLY Remarks (or Party Ledger!B3) editable."""
+    unprotected = _unprotected_ranges_for_tab(sid, tab)
+    kind = tab.meta.get("kind", "")
+    if kind == "party_ledger":
+        desc = f"{PROTECTED_RANGE_PREFIX} Locked (only party dropdown B3 is editable)"
+    elif unprotected:
+        desc = f"{PROTECTED_RANGE_PREFIX} Locked to Tally data (only Remarks column is editable)"
+    else:
+        desc = f"{PROTECTED_RANGE_PREFIX} Locked read-only (auto-updated from Tally)"
+
+    protected_range: dict[str, Any] = {
+        "range": {"sheetId": sid},
+        "description": desc,
+        "warningOnly": False,
+        "editors": {
+            "users": [service_account_email] if service_account_email else [],
+            "domainUsersCanEdit": False,
+        },
+    }
+    if unprotected:
+        protected_range["unprotectedRanges"] = unprotected
+    return {"addProtectedRange": {"protectedRange": protected_range}}
+
+
 def build_formatting_requests(
     tabs: list[TabPayload],
     sheet_id_by_title: dict[str, int],
     existing_cond_rule_counts: dict[str, int] | None = None,
     existing_merges: dict[str, list[dict[str, Any]]] | None = None,
+    existing_protected_range_ids: dict[str, list[int]] | None = None,
+    service_account_email: str | None = None,
+    lock_tally_cells: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build all Google Sheets API v4 styling, validation, width & conditional requests."""
+    """Build all Google Sheets API v4 styling, validation, width, protection & conditional requests."""
     requests: list[dict[str, Any]] = []
     cond_counts = existing_cond_rule_counts or {}
     merges_map = existing_merges or {}
+    prot_map = existing_protected_range_ids or {}
 
     for tab in tabs:
         sid = sheet_id_by_title[tab.title]
         kind = tab.meta.get("kind", "")
 
-        # 1. Remove stale conditional formatting rules & merges so re-syncs never accumulate duplicates
+        # 1. Remove stale conditional formatting rules, merges & Tally Auto-Sync protections
         old_rule_count = cond_counts.get(tab.title, 0)
         for _ in range(old_rule_count):
             requests.append({"deleteConditionalFormatRule": {"sheetId": sid, "index": 0}})
 
         for old_merge in merges_map.get(tab.title, []):
             requests.append({"unmergeCells": {"range": old_merge}})
+
+        for old_pr_id in prot_map.get(tab.title, []):
+            requests.append({"deleteProtectedRange": {"protectedRangeId": old_pr_id}})
 
         # 2. Freeze header row & set clean default font across active grid
         requests.append(
@@ -416,6 +494,10 @@ def build_formatting_requests(
             _style_master_debtors(requests, sid, tab)
         elif kind == "master_cash_bank":
             _style_master_cash_bank(requests, sid, tab)
+
+        # 4. Lock Tally-synced cells so colleagues can ONLY edit Remarks (and Party Ledger!B3 dropdown)
+        if lock_tally_cells:
+            requests.append(_build_protection_request(sid, tab, service_account_email))
 
     return requests
 
@@ -517,13 +599,25 @@ def _style_debtors(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> Non
     data_end = tab.meta["data_end_row"]
     total_row = tab.meta["total_row"]
 
-    reqs.append(_navy_header_req(sid, 0, 0, 12))
+    reqs.append(_navy_header_req(sid, 0, 0, 13))
     reqs.append(_set_row_height_req(sid, 0, 30))
     reqs.append(_number_format_req(sid, 1, end_row, 1, 9, INR_FORMAT))
-    reqs.append(_borders_req(sid, 0, end_row, 0, 12))
+    reqs.append(_borders_req(sid, 0, end_row, 0, 13))
+    # Soft cream fill on editable Remarks column M (col 12)
+    reqs.append(
+        _repeat_cell(
+            sid,
+            1,
+            data_end,
+            12,
+            13,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
 
     if total_row:
-        reqs.extend(_total_row_req(sid, total_row - 1, 0, 12))
+        reqs.extend(_total_row_req(sid, total_row - 1, 0, 13))
 
     # Conditional formatting: Status column J (col 9) & Overdue 90+d column I (col 8)
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 9, 10, "PAID", GREEN_BG, GREEN_FG))
@@ -531,8 +625,9 @@ def _style_debtors(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> Non
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 9, 10, "OVERDUE", RED_BG, RED_FG))
     reqs.append(_cond_rule_number(sid, 1, data_end, 8, 9, "NUMBER_GREATER", "0", RED_BG, RED_FG, bold=True))
 
-    widths = _estimate_column_widths(tab, 12)
+    widths = _estimate_column_widths(tab, 13)
     widths[0] = max(widths[0], 230)
+    widths[12] = max(widths[12], 210)
     reqs.extend(_column_width_reqs(sid, widths))
 
 
@@ -558,7 +653,22 @@ def _style_bills_receivable(reqs: list[dict[str, Any]], sid: int, tab: TabPayloa
     reqs.append(_number_format_req(sid, 2, end_row, 5, 6, INT_FORMAT, align="CENTER"))
     reqs.append(_borders_req(sid, 1, end_row, 0, 7))
 
-    # Highlight each Party header row cleanly (soft blue/slate bold)
+    # Soft cream fill on editable Remarks column G (col 6) on bill rows
+    data_end = (grand_total_row - 1) if grand_total_row else end_row
+    if data_end > 2:
+        reqs.append(
+            _repeat_cell(
+                sid,
+                2,
+                data_end,
+                6,
+                7,
+                {"backgroundColor": REMARKS_EDITABLE_BG},
+                "userEnteredFormat.backgroundColor",
+            )
+        )
+
+    # Highlight each Party header row cleanly (soft blue/slate bold on A..F, cream on editable G)
     for pr in party_rows:
         reqs.append(
             _repeat_cell(
@@ -566,12 +676,23 @@ def _style_bills_receivable(reqs: list[dict[str, Any]], sid: int, tab: TabPayloa
                 pr - 1,
                 pr,
                 0,
-                7,
+                6,
                 {
                     "backgroundColor": SOFT_BLUE_BG,
                     "textFormat": {"bold": True, "foregroundColor": DARK_TEXT, "fontSize": 10},
                 },
                 "userEnteredFormat(backgroundColor,textFormat)",
+            )
+        )
+        reqs.append(
+            _repeat_cell(
+                sid,
+                pr - 1,
+                pr,
+                6,
+                7,
+                {"textFormat": {"bold": True, "foregroundColor": DARK_TEXT, "fontSize": 10}},
+                "userEnteredFormat.textFormat",
             )
         )
 
@@ -757,16 +878,27 @@ def _style_cash_bank(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> N
     reg_end = tab.meta["register_end_row"]
 
     # Row 1: Hero title
-    reqs.append(_merge_req(sid, 0, 1, 0, 10))
-    reqs.append(_navy_header_req(sid, 0, 0, 10, font_size=12))
+    reqs.append(_merge_req(sid, 0, 1, 0, 11))
+    reqs.append(_navy_header_req(sid, 0, 0, 11, font_size=12))
     reqs.append(_set_row_height_req(sid, 0, 34))
 
     # Row 2: Account summary header
-    reqs.append(_navy_header_req(sid, 1, 0, 7))
+    reqs.append(_navy_header_req(sid, 1, 0, 11))
     reqs.append(_number_format_req(sid, acct_start - 1, acct_total or acct_end, 2, 6, INR_FORMAT))
-    reqs.append(_borders_req(sid, 1, acct_total or acct_end, 0, 7))
+    reqs.append(_borders_req(sid, 1, acct_total or acct_end, 0, 11))
+    reqs.append(
+        _repeat_cell(
+            sid,
+            acct_start - 1,
+            acct_end,
+            10,
+            11,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
     if acct_total:
-        reqs.extend(_total_row_req(sid, acct_total - 1, 0, 7))
+        reqs.extend(_total_row_req(sid, acct_total - 1, 0, 11))
 
     # Summary conditional highlights
     reqs.append(_cond_rule_text_eq(sid, acct_start - 1, acct_end, 6, 7, "AVAILABLE", GREEN_BG, GREEN_FG))
@@ -774,14 +906,14 @@ def _style_cash_bank(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> N
     reqs.append(_cond_rule_number(sid, acct_start - 1, acct_end, 5, 6, "NUMBER_LESS", "0", RED_BG, RED_FG, bold=True))
 
     # Register banner & header
-    reqs.append(_merge_req(sid, reg_banner - 1, reg_banner, 0, 10))
+    reqs.append(_merge_req(sid, reg_banner - 1, reg_banner, 0, 11))
     reqs.append(
         _repeat_cell(
             sid,
             reg_banner - 1,
             reg_banner,
             0,
-            10,
+            11,
             {
                 "backgroundColor": SLATE_SUBHEADER_BG,
                 "textFormat": {"foregroundColor": WHITE, "bold": True, "fontSize": 10},
@@ -789,7 +921,7 @@ def _style_cash_bank(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> N
             "userEnteredFormat(backgroundColor,textFormat)",
         )
     )
-    reqs.append(_navy_header_req(sid, reg_header - 1, 0, 10))
+    reqs.append(_navy_header_req(sid, reg_header - 1, 0, 11))
     reqs.append(_set_row_height_req(sid, reg_header - 1, 28))
 
     # Register number formats & borders
@@ -798,14 +930,25 @@ def _style_cash_bank(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> N
     reqs.append(_number_format_req(sid, reg_start - 1, reg_end, 6, 7, INR_OUTFLOW_FORMAT))
     reqs.append(_number_format_req(sid, reg_start - 1, reg_end, 7, 8, INR_SIGNED_FORMAT))
     reqs.append(_number_format_req(sid, reg_start - 1, reg_end, 8, 9, INR_FORMAT))
-    reqs.append(_borders_req(sid, reg_header - 1, reg_end, 0, 10))
+    reqs.append(_borders_req(sid, reg_header - 1, reg_end, 0, 11))
+    reqs.append(
+        _repeat_cell(
+            sid,
+            reg_start - 1,
+            reg_end,
+            10,
+            11,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
 
     # Green for +inflows, soft red for -outflows / negative running balance
     reqs.append(_cond_rule_number(sid, reg_start - 1, reg_end, 7, 8, "NUMBER_GREATER", "0", GREEN_BG, GREEN_FG, bold=True))
     reqs.append(_cond_rule_number(sid, reg_start - 1, reg_end, 7, 8, "NUMBER_LESS", "0", RED_BG, RED_FG, bold=True))
     reqs.append(_cond_rule_number(sid, reg_start - 1, reg_end, 8, 9, "NUMBER_LESS", "0", RED_BG, RED_FG, bold=True))
 
-    reqs.extend(_column_width_reqs(sid, [110, 115, 100, 180, 210, 140, 140, 140, 165, 240]))
+    reqs.extend(_column_width_reqs(sid, [110, 115, 100, 180, 210, 140, 140, 140, 165, 240, 200]))
 
 
 def _style_creditors(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:
@@ -813,42 +956,65 @@ def _style_creditors(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> N
     data_end = tab.meta["data_end_row"]
     total_row = tab.meta["total_row"]
 
-    reqs.append(_navy_header_req(sid, 0, 0, 6))
+    reqs.append(_navy_header_req(sid, 0, 0, 7))
     reqs.append(_set_row_height_req(sid, 0, 30))
     reqs.append(_number_format_req(sid, 1, end_row, 1, 5, INR_FORMAT))
-    reqs.append(_borders_req(sid, 0, end_row, 0, 6))
+    reqs.append(_borders_req(sid, 0, end_row, 0, 7))
+    reqs.append(
+        _repeat_cell(
+            sid,
+            1,
+            data_end,
+            6,
+            7,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
 
     if total_row:
-        reqs.extend(_total_row_req(sid, total_row - 1, 0, 6))
+        reqs.extend(_total_row_req(sid, total_row - 1, 0, 7))
 
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 5, 6, "PAID", GREEN_BG, GREEN_FG))
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 5, 6, "PENDING", AMBER_BG, AMBER_FG))
 
-    widths = _estimate_column_widths(tab, 6)
+    widths = _estimate_column_widths(tab, 7)
     widths[0] = max(widths[0], 240)
+    widths[6] = max(widths[6], 210)
     reqs.extend(_column_width_reqs(sid, widths))
 
 
 def _style_sales_purchase(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:
     end_row = len(tab.rows)
     total_row = tab.meta["total_row"]
+    data_end = tab.meta["data_end_row"]
 
-    reqs.append(_navy_header_req(sid, 0, 0, 7))
+    reqs.append(_navy_header_req(sid, 0, 0, 8))
     reqs.append(_set_row_height_req(sid, 0, 30))
     reqs.append(_number_format_req(sid, 1, end_row, 0, 1, DATE_FORMAT, num_type="DATE", align="CENTER"))
     reqs.append(_number_format_req(sid, 1, end_row, 5, 6, INR_FORMAT))
-    reqs.append(_borders_req(sid, 0, end_row, 0, 7))
+    reqs.append(_borders_req(sid, 0, end_row, 0, 8))
+    reqs.append(
+        _repeat_cell(
+            sid,
+            1,
+            data_end,
+            7,
+            8,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
 
     if total_row:
-        reqs.extend(_total_row_req(sid, total_row - 1, 0, 7))
+        reqs.extend(_total_row_req(sid, total_row - 1, 0, 8))
 
     # Subtle green tag on Sales, amber on Purchase, red on Credit/Debit Note
-    data_end = tab.meta["data_end_row"]
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 2, 3, "Sales", GREEN_BG, GREEN_FG))
     reqs.append(_cond_rule_text_eq(sid, 1, data_end, 2, 3, "Purchase", SOFT_BLUE_BG, DARK_TEXT))
     reqs.append(_cond_rule_text_contains(sid, 1, data_end, 2, 3, "Note", RED_BG, RED_FG))
 
-    reqs.extend(_column_width_reqs(sid, [110, 125, 110, 220, 260, 150, 260]))
+    reqs.extend(_column_width_reqs(sid, [110, 125, 110, 220, 260, 150, 240, 200]))
 
 
 def _style_pnl_bs(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:
@@ -952,24 +1118,35 @@ def _style_pnl_bs(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None
 def _style_all_entries(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:
     end_row = max(2, len(tab.rows))
 
-    reqs.append(_navy_header_req(sid, 0, 0, 11))
+    reqs.append(_navy_header_req(sid, 0, 0, 12))
     reqs.append(_set_row_height_req(sid, 0, 30))
 
-    # Fast column-wide number formatting (handles 20,000+ rows in just 4 API objects!)
+    # Fast column-wide number formatting (handles 20,000+ rows in just 5 API objects!)
     reqs.append(_number_format_req(sid, 1, end_row, 0, 1, DATE_FORMAT, num_type="DATE", align="CENTER"))
     reqs.append(_number_format_req(sid, 1, end_row, 6, 7, INR_SIGNED_FORMAT))
     reqs.append(_number_format_req(sid, 1, end_row, 7, 9, INR_FORMAT))
+    reqs.append(
+        _repeat_cell(
+            sid,
+            1,
+            end_row,
+            11,
+            12,
+            {"backgroundColor": REMARKS_EDITABLE_BG},
+            "userEnteredFormat.backgroundColor",
+        )
+    )
 
     # Enable native filter on header row for effortless ad-hoc exploration
     reqs.append(
         {
             "setBasicFilter": {
-                "filter": {"range": _grid_range(sid, 0, end_row, 0, 11)}
+                "filter": {"range": _grid_range(sid, 0, end_row, 0, 12)}
             }
         }
     )
 
-    reqs.extend(_column_width_reqs(sid, [105, 115, 100, 195, 205, 155, 145, 135, 135, 220, 240]))
+    reqs.extend(_column_width_reqs(sid, [105, 115, 100, 195, 205, 155, 145, 135, 135, 220, 240, 200]))
 
 
 def _style_master_overview(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:

@@ -183,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             client,
             entries_chunk_size=config.settings.entries_chunk_size,
             party_ledger_min_rows=config.settings.party_ledger_min_rows,
+            service_account_email=(config.service_account_info or {}).get("client_email"),
         )
         state_store = SyncStateStore(config.state_file)
         orchestrator = SyncOrchestrator(

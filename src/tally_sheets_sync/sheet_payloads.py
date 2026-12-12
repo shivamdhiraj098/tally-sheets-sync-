@@ -240,7 +240,162 @@ def _build_dashboard_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
     )
 
 
-def _build_debtors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
+@dataclass(frozen=True)
+class PreservedSheetEdits:
+    """User-entered values preserved across automatic Tally syncs."""
+
+    selected_party: str | None = None
+    debtor_remarks: dict[str, str] = field(default_factory=dict)
+    bill_remarks: dict[tuple[str, str], str] = field(default_factory=dict)
+    cash_bank_acct_remarks: dict[str, str] = field(default_factory=dict)
+    cash_bank_entry_remarks: dict[tuple[str, str, str, str, str, int], str] = field(default_factory=dict)
+    creditor_remarks: dict[str, str] = field(default_factory=dict)
+    sales_purchase_remarks: dict[tuple[str, str, str, str, int], str] = field(default_factory=dict)
+    all_entries_remarks: dict[tuple[str, str, str, str, str, int], str] = field(default_factory=dict)
+
+
+def _norm_key_str(val: Any) -> str:
+    return str(val).strip().lower() if val is not None else ""
+
+
+def _norm_amount_str(val: Any) -> str:
+    """Normalize currency/numeric cell display strings like '+₹5,000.00' or 5000.0 to '5000.00'."""
+    if val is None or val == "":
+        return "0.00"
+    if isinstance(val, Decimal):
+        return f"{val:.2f}"
+    if isinstance(val, (int, float)):
+        return f"{Decimal(str(val)):.2f}"
+    cleaned = str(val).replace("₹", "").replace(",", "").replace("+", "").strip()
+    if not cleaned:
+        return "0.00"
+    try:
+        return f"{Decimal(cleaned):.2f}"
+    except Exception:
+        return cleaned
+
+
+def parse_party_column_remarks(key_rows: list[list[Any]], remark_rows: list[list[Any]]) -> dict[str, str]:
+    """Map party_name (lowercase) -> remark from parallel 1-col slices (e.g. Debtors A2:A & M2:M)."""
+    out: dict[str, str] = {}
+    for k_row, r_row in zip(key_rows, remark_rows):
+        party = _norm_key_str(k_row[0] if k_row else "")
+        remark = str(r_row[0]).strip() if r_row and r_row[0] is not None else ""
+        if party and remark and not party.startswith("total (") and not party.startswith("no sundry"):
+            out[party] = remark
+    return out
+
+
+def parse_sales_purchase_remarks(
+    key_rows: list[list[Any]], remark_rows: list[list[Any]]
+) -> dict[tuple[str, str, str, str, int], str]:
+    """Map (date, vch_no, type, party, occurrence) -> remark from A2:D & H2:H."""
+    out: dict[tuple[str, str, str, str, int], str] = {}
+    seen: Counter[tuple[str, str, str, str]] = Counter()
+    for k_row, r_row in zip(key_rows, remark_rows):
+        vdate = _norm_key_str(k_row[0] if len(k_row) > 0 else "")
+        vno = _norm_key_str(k_row[1] if len(k_row) > 1 else "")
+        vtype = _norm_key_str(k_row[2] if len(k_row) > 2 else "")
+        party = _norm_key_str(k_row[3] if len(k_row) > 3 else "")
+        if not vdate or vdate.startswith("total ("):
+            continue
+        base = (vdate, vno, vtype, party)
+        occ = seen[base]
+        seen[base] += 1
+        remark = str(r_row[0]).strip() if r_row and r_row[0] is not None else ""
+        if remark:
+            out[(*base, occ)] = remark
+    return out
+
+
+def parse_cash_bank_remarks(
+    acct_or_date_rows: list[list[Any]],
+    net_rows: list[list[Any]],
+    remark_rows: list[list[Any]],
+) -> tuple[dict[str, str], dict[tuple[str, str, str, str, str, int], str]]:
+    """Extract account summary remarks & chronological entry remarks from Cash & Bank Book.
+
+    `acct_or_date_rows`: A1:D (0=Date/Account, 1=Vch/Group, 2=Type, 3=Account)
+    `net_rows`: H1:H (Net +/-)
+    `remark_rows`: K1:K (Remarks)
+    """
+    acct_remarks: dict[str, str] = {}
+    entry_remarks: dict[tuple[str, str, str, str, str, int], str] = {}
+    seen: Counter[tuple[str, str, str, str, str]] = Counter()
+    in_register = False
+
+    max_len = max(len(acct_or_date_rows), len(remark_rows))
+    for i in range(max_len):
+        row = acct_or_date_rows[i] if i < len(acct_or_date_rows) else []
+        col0 = str(row[0]).strip() if len(row) > 0 and row[0] is not None else ""
+        if i <= 1:
+            continue
+        if col0.upper().startswith("CHRONOLOGICAL CASH"):
+            in_register = True
+            continue
+        if in_register and col0 == "Date":
+            continue
+
+        rem_row = remark_rows[i] if i < len(remark_rows) else []
+        remark = str(rem_row[0]).strip() if rem_row and rem_row[0] is not None else ""
+
+        if not in_register:
+            if col0 and not col0.upper().startswith("TOTAL CASH") and not col0.startswith("No Cash/Bank"):
+                if remark:
+                    acct_remarks[col0.lower()] = remark
+        else:
+            if not col0:
+                continue
+            vdate = col0.lower()
+            vno = _norm_key_str(row[1] if len(row) > 1 else "")
+            vtype = _norm_key_str(row[2] if len(row) > 2 else "")
+            acct = _norm_key_str(row[3] if len(row) > 3 else "")
+            net_r = net_rows[i] if i < len(net_rows) else []
+            net_s = _norm_amount_str(net_r[0] if net_r else "")
+            base = (vdate, vno, vtype, acct, net_s)
+            occ = seen[base]
+            seen[base] += 1
+            if remark:
+                entry_remarks[(*base, occ)] = remark
+
+    return acct_remarks, entry_remarks
+
+
+def parse_all_entries_remarks(
+    key_rows: list[list[Any]],
+    impact_rows: list[list[Any]],
+    remark_rows: list[list[Any]],
+) -> dict[tuple[str, str, str, str, str, int], str]:
+    """Map (date, vch_no, type, ledger, signed_impact, occurrence) -> remark from All Entries."""
+    if not remark_rows:
+        return {}
+    out: dict[tuple[str, str, str, str, str, int], str] = {}
+    seen: Counter[tuple[str, str, str, str, str]] = Counter()
+    for i, r_row in enumerate(remark_rows):
+        if i >= len(key_rows):
+            break
+        k_row = key_rows[i]
+        vdate = _norm_key_str(k_row[0] if len(k_row) > 0 else "")
+        vno = _norm_key_str(k_row[1] if len(k_row) > 1 else "")
+        vtype = _norm_key_str(k_row[2] if len(k_row) > 2 else "")
+        ledger = _norm_key_str(k_row[4] if len(k_row) > 4 else "")
+        imp_r = impact_rows[i] if i < len(impact_rows) else []
+        imp_s = _norm_amount_str(imp_r[0] if imp_r else "")
+        base = (vdate, vno, vtype, ledger, imp_s)
+        occ = seen[base]
+        seen[base] += 1
+        remark = str(r_row[0]).strip() if r_row and r_row[0] is not None else ""
+        if remark:
+            out[(*base, occ)] = remark
+    return out
+
+
+def _build_debtors_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    preserved_remarks: dict[str, str] | None = None,
+) -> TabPayload:
+    remarks_map = preserved_remarks or {}
     header = [
         "Party Name",
         "Opening",
@@ -254,6 +409,7 @@ def _build_debtors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
         "Status",
         "Phone",
         "GSTIN",
+        "Remarks",
     ]
     rows: list[list[Any]] = [header]
 
@@ -272,6 +428,7 @@ def _build_debtors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                 d.status,
                 d.phone,
                 d.gstin,
+                remarks_map.get(d.party_name.lower(), ""),
             ]
         )
 
@@ -291,16 +448,17 @@ def _build_debtors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                 "",
                 "",
                 "",
+                "",
             ]
         )
     else:
-        rows.append(["No sundry debtors found", ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, "PAID", "", ""])
+        rows.append(["No sundry debtors found", ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO, "PAID", "", "", ""])
         data_end_row = 2
 
     return TabPayload(
         title="Debtors (Receivables)",
         rows=rows,
-        col_count=12,
+        col_count=13,
         min_row_count=max(20, len(rows) + 5),
         frozen_rows=1,
         meta={
@@ -606,10 +764,18 @@ def _build_party_ledger_tab(
     )
 
 
-def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
+def _build_cash_bank_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    acct_remarks: dict[str, str] | None = None,
+    entry_remarks: dict[tuple[str, str, str, str, str, int], str] | None = None,
+) -> TabPayload:
+    a_rem = acct_remarks or {}
+    e_rem = entry_remarks or {}
     rows: list[list[Any]] = [
         [
             f"CASH, BANK & OD BOOK — {snapshot.company.name} ({snapshot.financial_year})",
+            "",
             "",
             "",
             "",
@@ -631,6 +797,7 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
             "",
             "",
             "",
+            "Remarks",
         ],
     ]
 
@@ -650,6 +817,7 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                     "",
                     "",
                     "",
+                    a_rem.get(acct.account_name.lower(), ""),
                 ]
             )
         acct_end_row = len(rows)
@@ -666,19 +834,21 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                 "",
                 "",
                 "",
+                "",
             ]
         )
     else:
-        rows.append(["No Cash/Bank accounts found", "", ZERO, ZERO, ZERO, ZERO, "AVAILABLE", "", "", ""])
+        rows.append(["No Cash/Bank accounts found", "", ZERO, ZERO, ZERO, ZERO, "AVAILABLE", "", "", "", ""])
         acct_end_row = 3
         acct_total_row = None
 
     # Spacer + Chronological Register
-    rows.append([""] * 10)
+    rows.append([""] * 11)
     register_banner_row = len(rows) + 1
     rows.append(
         [
             "CHRONOLOGICAL CASH & BANK REGISTER (+Inflow / -Outflow with Live Running Balance per Account)",
+            "",
             "",
             "",
             "",
@@ -703,12 +873,23 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
             "Net (+/-)",
             "Account Running Balance",
             "Narration",
+            "Remarks",
         ]
     )
 
     register_start_row = len(rows) + 1
     if snapshot.cash_bank_entries:
+        seen_cb: Counter[tuple[str, str, str, str, str]] = Counter()
         for entry in snapshot.cash_bank_entries:
+            base = (
+                entry.voucher_date.isoformat().lower(),
+                entry.voucher_number.strip().lower(),
+                entry.voucher_type.strip().lower(),
+                entry.account_name.strip().lower(),
+                _norm_amount_str(entry.net_impact),
+            )
+            occ = seen_cb[base]
+            seen_cb[base] += 1
             rows.append(
                 [
                     entry.voucher_date,
@@ -721,17 +902,18 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                     entry.net_impact,
                     entry.running_balance,
                     entry.narration,
+                    e_rem.get((*base, occ), ""),
                 ]
             )
     else:
-        rows.append(["", "", "", "No cash or bank transactions", "", ZERO, ZERO, ZERO, ZERO, ""])
+        rows.append(["", "", "", "No cash or bank transactions", "", ZERO, ZERO, ZERO, ZERO, "", ""])
 
     register_end_row = len(rows)
 
     return TabPayload(
         title="Cash & Bank Book",
         rows=rows,
-        col_count=10,
+        col_count=11,
         min_row_count=max(25, len(rows) + 5),
         frozen_rows=1,
         meta={
@@ -747,7 +929,12 @@ def _build_cash_bank_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
     )
 
 
-def _build_creditors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
+def _build_creditors_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    preserved_remarks: dict[str, str] | None = None,
+) -> TabPayload:
+    remarks_map = preserved_remarks or {}
     header = [
         "Party Name",
         "Opening",
@@ -755,6 +942,7 @@ def _build_creditors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
         "Total Paid (-Dr)",
         "Balance Left to Pay",
         "Status",
+        "Remarks",
     ]
     rows: list[list[Any]] = [header]
 
@@ -767,6 +955,7 @@ def _build_creditors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                 c.total_paid,
                 c.balance_left,
                 c.status,
+                remarks_map.get(c.party_name.lower(), ""),
             ]
         )
 
@@ -780,16 +969,17 @@ def _build_creditors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
                 Formula(f"=SUM(D2:D{data_end_row})"),
                 Formula(f"=SUM(E2:E{data_end_row})"),
                 "",
+                "",
             ]
         )
     else:
-        rows.append(["No sundry creditors found", ZERO, ZERO, ZERO, ZERO, "PAID"])
+        rows.append(["No sundry creditors found", ZERO, ZERO, ZERO, ZERO, "PAID", ""])
         data_end_row = 2
 
     return TabPayload(
         title="Creditors (Payables)",
         rows=rows,
-        col_count=6,
+        col_count=7,
         min_row_count=max(20, len(rows) + 5),
         frozen_rows=1,
         meta={
@@ -801,7 +991,12 @@ def _build_creditors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
     )
 
 
-def _build_sales_purchase_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
+def _build_sales_purchase_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    preserved_remarks: dict[tuple[str, str, str, str, int], str] | None = None,
+) -> TabPayload:
+    remarks_map = preserved_remarks or {}
     header = [
         "Date",
         "Vch No",
@@ -810,10 +1005,20 @@ def _build_sales_purchase_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload
         "Items & Qty",
         "Amount",
         "Narration",
+        "Remarks",
     ]
     rows: list[list[Any]] = [header]
 
+    seen_sp: Counter[tuple[str, str, str, str]] = Counter()
     for sp in snapshot.sales_purchase:
+        base = (
+            sp.voucher_date.isoformat().lower(),
+            sp.voucher_number.strip().lower(),
+            sp.base_voucher_type.strip().lower(),
+            sp.party_name.strip().lower(),
+        )
+        occ = seen_sp[base]
+        seen_sp[base] += 1
         rows.append(
             [
                 sp.voucher_date,
@@ -823,6 +1028,7 @@ def _build_sales_purchase_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload
                 sp.items_summary,
                 sp.amount,
                 sp.narration,
+                remarks_map.get((*base, occ), ""),
             ]
         )
 
@@ -837,16 +1043,17 @@ def _build_sales_purchase_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload
                 "",
                 Formula(f"=SUM(F2:F{data_end_row})"),
                 "",
+                "",
             ]
         )
     else:
-        rows.append(["", "", "", "No Sales or Purchase vouchers found", "", ZERO, ""])
+        rows.append(["", "", "", "No Sales or Purchase vouchers found", "", ZERO, "", ""])
         data_end_row = 2
 
     return TabPayload(
         title="Sales & Purchase",
         rows=rows,
-        col_count=7,
+        col_count=8,
         min_row_count=max(20, len(rows) + 5),
         frozen_rows=1,
         meta={
@@ -1033,7 +1240,12 @@ def _build_pnl_balance_sheet_tab(snapshot: CompanyAccountingSnapshot) -> TabPayl
     )
 
 
-def _build_all_entries_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
+def _build_all_entries_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    preserved_remarks: dict[tuple[str, str, str, str, str, int], str] | None = None,
+) -> TabPayload:
+    remarks_map = preserved_remarks or {}
     header = [
         "Date",
         "Vch No",
@@ -1046,30 +1258,62 @@ def _build_all_entries_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
         "Credit",
         "Items/Qty",
         "Narration",
+        "Remarks",
     ]
     rows: list[list[Any]] = [header]
 
-    for e in snapshot.all_entries:
-        rows.append(
-            [
-                e.voucher_date,
-                e.voucher_number,
-                e.voucher_type,
-                e.party_name,
-                e.ledger_name,
-                e.group_name,
-                e.signed_impact,
-                e.debit_amount,
-                e.credit_amount,
-                e.items_summary,
-                e.narration,
-            ]
-        )
+    if remarks_map:
+        seen_ae: Counter[tuple[str, str, str, str, str]] = Counter()
+        for e in snapshot.all_entries:
+            base = (
+                e.voucher_date.isoformat().lower(),
+                e.voucher_number.strip().lower(),
+                e.voucher_type.strip().lower(),
+                e.ledger_name.strip().lower(),
+                _norm_amount_str(e.signed_impact),
+            )
+            occ = seen_ae[base]
+            seen_ae[base] += 1
+            rows.append(
+                [
+                    e.voucher_date,
+                    e.voucher_number,
+                    e.voucher_type,
+                    e.party_name,
+                    e.ledger_name,
+                    e.group_name,
+                    e.signed_impact,
+                    e.debit_amount,
+                    e.credit_amount,
+                    e.items_summary,
+                    e.narration,
+                    remarks_map.get((*base, occ), ""),
+                ]
+            )
+    else:
+        # Fast path when no remarks exist on All Entries (zero Counter overhead on 20,000+ rows)
+        for e in snapshot.all_entries:
+            rows.append(
+                [
+                    e.voucher_date,
+                    e.voucher_number,
+                    e.voucher_type,
+                    e.party_name,
+                    e.ledger_name,
+                    e.group_name,
+                    e.signed_impact,
+                    e.debit_amount,
+                    e.credit_amount,
+                    e.items_summary,
+                    e.narration,
+                    "",
+                ]
+            )
 
     return TabPayload(
         title="All Entries",
         rows=rows,
-        col_count=11,
+        col_count=12,
         min_row_count=max(20, len(rows) + 10),
         frozen_rows=1,
         meta={
@@ -1085,25 +1329,34 @@ def build_company_workbook_payload(
     selected_party: str | None = None,
     party_ledger_min_rows: int = 200,
     preserved_bill_remarks: dict[tuple[str, str], str] | None = None,
+    preserved_edits: PreservedSheetEdits | None = None,
 ) -> list[TabPayload]:
     """Build all 9 formatted tab payloads for a single company Google Sheet."""
+    edits = preserved_edits or PreservedSheetEdits(
+        selected_party=selected_party,
+        bill_remarks=preserved_bill_remarks or {},
+    )
+    eff_selected = selected_party if selected_party is not None else edits.selected_party
+    eff_bill_remarks = preserved_bill_remarks if preserved_bill_remarks is not None else edits.bill_remarks
+
     return [
         _build_dashboard_tab(snapshot),
-        _build_debtors_tab(snapshot),
-        _build_bills_receivable_tab(
-            snapshot,
-            preserved_remarks=preserved_bill_remarks,
-        ),
+        _build_debtors_tab(snapshot, preserved_remarks=edits.debtor_remarks),
+        _build_bills_receivable_tab(snapshot, preserved_remarks=eff_bill_remarks),
         _build_party_ledger_tab(
             snapshot,
-            selected_party=selected_party,
+            selected_party=eff_selected,
             min_rows=party_ledger_min_rows,
         ),
-        _build_cash_bank_tab(snapshot),
-        _build_creditors_tab(snapshot),
-        _build_sales_purchase_tab(snapshot),
+        _build_cash_bank_tab(
+            snapshot,
+            acct_remarks=edits.cash_bank_acct_remarks,
+            entry_remarks=edits.cash_bank_entry_remarks,
+        ),
+        _build_creditors_tab(snapshot, preserved_remarks=edits.creditor_remarks),
+        _build_sales_purchase_tab(snapshot, preserved_remarks=edits.sales_purchase_remarks),
         _build_pnl_balance_sheet_tab(snapshot),
-        _build_all_entries_tab(snapshot),
+        _build_all_entries_tab(snapshot, preserved_remarks=edits.all_entries_remarks),
     ]
 
 

@@ -186,6 +186,7 @@ class FakeSpreadsheet:
         self.title = title
         self.writable = writable
         self._next_sheet_id = 100
+        self._next_protected_id = 5000
         self.sheets: dict[str, dict[str, Any]] = {}
         for idx, tab_name in enumerate(initial_tabs or ["Sheet1"]):
             sid = self._next_sheet_id
@@ -199,6 +200,7 @@ class FakeSpreadsheet:
                 },
                 "conditionalFormats": [],
                 "merges": [],
+                "protectedRanges": [],
             }
         self.written_ranges: dict[str, list[list[Any]]] = {}
         self.batch_update_calls: list[list[dict[str, Any]]] = []
@@ -249,8 +251,27 @@ class FakeSpreadsheet:
                     "properties": props,
                     "conditionalFormats": [],
                     "merges": [],
+                    "protectedRanges": [],
                 }
                 replies.append({"addSheet": {"properties": props}})
+            elif "addProtectedRange" in req:
+                pr = dict(req["addProtectedRange"]["protectedRange"])
+                pr_id = self._next_protected_id
+                self._next_protected_id += 1
+                pr["protectedRangeId"] = pr_id
+                sid = pr["range"]["sheetId"]
+                for info in self.sheets.values():
+                    if info["properties"]["sheetId"] == sid:
+                        info.setdefault("protectedRanges", []).append(pr)
+                        break
+                replies.append({"addProtectedRange": {"protectedRange": pr}})
+            elif "deleteProtectedRange" in req:
+                del_pr_id = req["deleteProtectedRange"]["protectedRangeId"]
+                for info in self.sheets.values():
+                    info["protectedRanges"] = [
+                        p for p in info.get("protectedRanges", []) if p.get("protectedRangeId") != del_pr_id
+                    ]
+                replies.append({})
             elif "deleteSheet" in req:
                 del_sid = req["deleteSheet"]["sheetId"]
                 for name, info in list(self.sheets.items()):
@@ -318,8 +339,13 @@ class FakeSpreadsheet:
 class FakeGspreadClient:
     """In-memory mock of `gspread.Client`."""
 
-    def __init__(self, spreadsheets: dict[str, FakeSpreadsheet]) -> None:
+    def __init__(
+        self,
+        spreadsheets: dict[str, FakeSpreadsheet],
+        service_account_email: str = "tally-bot@test.iam.gserviceaccount.com",
+    ) -> None:
         self.spreadsheets = spreadsheets
+        self.service_account_email = service_account_email
         self.open_calls: list[str] = []
 
     def open_by_key(self, key: str) -> FakeSpreadsheet:

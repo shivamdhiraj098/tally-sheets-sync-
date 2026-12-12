@@ -22,15 +22,20 @@ from gspread.exceptions import APIError
 
 from .models import CompanyAccountingSnapshot
 from .sheet_payloads import (
+    PreservedSheetEdits,
     TabPayload,
     a1_col,
     build_company_workbook_payload,
     build_master_workbook_payload,
+    parse_all_entries_remarks,
+    parse_cash_bank_remarks,
     parse_existing_bill_remarks,
+    parse_party_column_remarks,
+    parse_sales_purchase_remarks,
     quote_sheet_name,
     serialize_grid,
 )
-from .sheet_styling import build_formatting_requests
+from .sheet_styling import PROTECTED_RANGE_PREFIX, build_formatting_requests
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +94,16 @@ class GoogleSheetsWriter:
         *,
         entries_chunk_size: int = 15000,
         party_ledger_min_rows: int = 200,
+        service_account_email: str | None = None,
     ) -> None:
         self.client = client
         self.entries_chunk_size = max(1000, entries_chunk_size)
         self.party_ledger_min_rows = max(50, party_ledger_min_rows)
+        self.service_account_email = (
+            service_account_email
+            or getattr(getattr(client, "auth", None), "service_account_email", None)
+            or getattr(client, "service_account_email", None)
+        )
 
     def verify_sheet_access(self, sheet_id: str) -> dict[str, Any]:
         """Verify read + Editor write permission on a Google Sheet WITHOUT modifying any data.
@@ -152,7 +163,7 @@ class GoogleSheetsWriter:
                 {
                     "fields": (
                         "sheets(properties(sheetId,title,index,gridProperties),"
-                        "conditionalFormats,merges)"
+                        "conditionalFormats,merges,protectedRanges(protectedRangeId,description))"
                     )
                 }
             )
@@ -163,38 +174,84 @@ class GoogleSheetsWriter:
             s["properties"]["title"]: s for s in meta.get("sheets", [])
         }
 
-        # Preserve user's currently selected party (`Party Ledger!B3`) AND any staff follow-up
-        # notes in `Bills Receivable` Col G in ONE single values_batch_get call!
-        selected_party: str | None = None
-        preserved_bill_remarks: dict[tuple[str, str], str] = {}
-        preserve_ranges: list[str] = []
-        if "Party Ledger" in existing_sheets:
-            preserve_ranges.append("'Party Ledger'!B3")
-        if "Bills Receivable" in existing_sheets:
-            preserve_ranges.append("'Bills Receivable'!B1:G")
+        # Preserve user's selected party (`Party Ledger!B3`) AND all staff Remarks columns
+        # across every entry tab in ONE single values_batch_get call!
+        def _col_count(tab_name: str) -> int:
+            info = existing_sheets.get(tab_name)
+            if not info:
+                return 0
+            return int(info.get("properties", {}).get("gridProperties", {}).get("columnCount", 0))
 
-        if preserve_ranges:
+        named_ranges: list[tuple[str, str]] = []
+        if "Party Ledger" in existing_sheets:
+            named_ranges.append(("pl_party", "'Party Ledger'!B3"))
+        if _col_count("Debtors (Receivables)") >= 13:
+            named_ranges.append(("deb_keys", "'Debtors (Receivables)'!A2:A"))
+            named_ranges.append(("deb_rem", "'Debtors (Receivables)'!M2:M"))
+        if _col_count("Bills Receivable") >= 7:
+            named_ranges.append(("br_all", "'Bills Receivable'!B1:G"))
+        if _col_count("Cash & Bank Book") >= 11:
+            named_ranges.append(("cb_keys", "'Cash & Bank Book'!A1:D"))
+            named_ranges.append(("cb_net", "'Cash & Bank Book'!H1:H"))
+            named_ranges.append(("cb_rem", "'Cash & Bank Book'!K1:K"))
+        if _col_count("Creditors (Payables)") >= 7:
+            named_ranges.append(("cred_keys", "'Creditors (Payables)'!A2:A"))
+            named_ranges.append(("cred_rem", "'Creditors (Payables)'!G2:G"))
+        if _col_count("Sales & Purchase") >= 8:
+            named_ranges.append(("sp_keys", "'Sales & Purchase'!A2:D"))
+            named_ranges.append(("sp_rem", "'Sales & Purchase'!H2:H"))
+        if _col_count("All Entries") >= 12:
+            named_ranges.append(("ae_keys", "'All Entries'!A2:E"))
+            named_ranges.append(("ae_imp", "'All Entries'!G2:G"))
+            named_ranges.append(("ae_rem", "'All Entries'!L2:L"))
+
+        preserved_edits = PreservedSheetEdits()
+        if named_ranges:
             try:
+                raw_ranges = [rng for _, rng in named_ranges]
                 batch_res = _with_retry(
-                    lambda: spreadsheet.values_batch_get(preserve_ranges)
+                    lambda: spreadsheet.values_batch_get(raw_ranges)
                 )
                 api_calls += 1
-                for req_rng, vr in zip(preserve_ranges, batch_res.get("valueRanges", [])):
-                    vals = vr.get("values") or []
-                    if req_rng.startswith("'Party Ledger'"):
-                        if vals and vals[0]:
-                            selected_party = str(vals[0][0]).strip() or None
-                    elif req_rng.startswith("'Bills Receivable'"):
-                        preserved_bill_remarks = parse_existing_bill_remarks(vals)
+                fetched: dict[str, list[list[Any]]] = {}
+                for (tag, _), vr in zip(named_ranges, batch_res.get("valueRanges", [])):
+                    fetched[tag] = vr.get("values") or []
+
+                pl_vals = fetched.get("pl_party") or []
+                selected_party = str(pl_vals[0][0]).strip() if (pl_vals and pl_vals[0]) else None
+
+                cb_acct_rem, cb_entry_rem = parse_cash_bank_remarks(
+                    fetched.get("cb_keys", []),
+                    fetched.get("cb_net", []),
+                    fetched.get("cb_rem", []),
+                )
+                preserved_edits = PreservedSheetEdits(
+                    selected_party=selected_party or None,
+                    debtor_remarks=parse_party_column_remarks(
+                        fetched.get("deb_keys", []), fetched.get("deb_rem", [])
+                    ),
+                    bill_remarks=parse_existing_bill_remarks(fetched.get("br_all", [])),
+                    cash_bank_acct_remarks=cb_acct_rem,
+                    cash_bank_entry_remarks=cb_entry_rem,
+                    creditor_remarks=parse_party_column_remarks(
+                        fetched.get("cred_keys", []), fetched.get("cred_rem", [])
+                    ),
+                    sales_purchase_remarks=parse_sales_purchase_remarks(
+                        fetched.get("sp_keys", []), fetched.get("sp_rem", [])
+                    ),
+                    all_entries_remarks=parse_all_entries_remarks(
+                        fetched.get("ae_keys", []),
+                        fetched.get("ae_imp", []),
+                        fetched.get("ae_rem", []),
+                    ),
+                )
             except APIError:
-                selected_party = None
-                preserved_bill_remarks = {}
+                preserved_edits = PreservedSheetEdits()
 
         tabs = build_company_workbook_payload(
             snapshot,
-            selected_party=selected_party,
             party_ledger_min_rows=self.party_ledger_min_rows,
-            preserved_bill_remarks=preserved_bill_remarks,
+            preserved_edits=preserved_edits,
         )
 
         extra_calls, total_rows = self._write_workbook_tabs(
@@ -235,7 +292,7 @@ class GoogleSheetsWriter:
                 {
                     "fields": (
                         "sheets(properties(sheetId,title,index,gridProperties),"
-                        "conditionalFormats,merges)"
+                        "conditionalFormats,merges,protectedRanges(protectedRangeId,description))"
                     )
                 }
             )
@@ -280,6 +337,7 @@ class GoogleSheetsWriter:
         sheet_id_by_title: dict[str, int] = {}
         cond_rule_counts: dict[str, int] = {}
         merges_by_title: dict[str, list[dict[str, Any]]] = {}
+        protected_ids_by_title: dict[str, list[int]] = {}
 
         # Step A: Add any missing worksheets in ONE batch call
         add_requests: list[dict[str, Any]] = []
@@ -290,6 +348,12 @@ class GoogleSheetsWriter:
                 sheet_id_by_title[tab.title] = int(s_info["properties"]["sheetId"])
                 cond_rule_counts[tab.title] = len(s_info.get("conditionalFormats") or [])
                 merges_by_title[tab.title] = list(s_info.get("merges") or [])
+                protected_ids_by_title[tab.title] = [
+                    int(pr["protectedRangeId"])
+                    for pr in (s_info.get("protectedRanges") or [])
+                    if str(pr.get("description") or "").startswith(PROTECTED_RANGE_PREFIX)
+                    and pr.get("protectedRangeId") is not None
+                ]
             else:
                 missing_titles.append(tab.title)
                 add_requests.append(
@@ -315,6 +379,7 @@ class GoogleSheetsWriter:
                 sheet_id_by_title[title] = int(reply["addSheet"]["properties"]["sheetId"])
                 cond_rule_counts[title] = 0
                 merges_by_title[title] = []
+                protected_ids_by_title[title] = []
 
         # Step B: Resize grids, order tabs, clear stale values & basic filters (1 batch call)
         prep_requests: list[dict[str, Any]] = []
@@ -451,13 +516,17 @@ class GoogleSheetsWriter:
             )
             api_calls += 1
 
-        # Step D: Apply ALL formatting, number formats, borders, column widths, data validation &
-        # conditional rules across the entire workbook in ONE single batch_update call!
+        # Step D: Apply ALL formatting, number formats, borders, column widths, data validation,
+        # sheet-level Protected Ranges (locking Tally data, allowing only Remarks & Party Ledger!B3)
+        # & conditional rules across the entire workbook in ONE single batch_update call!
         style_requests = build_formatting_requests(
             tabs=tabs,
             sheet_id_by_title=sheet_id_by_title,
             existing_cond_rule_counts=cond_rule_counts,
             existing_merges=merges_by_title,
+            existing_protected_range_ids=protected_ids_by_title,
+            service_account_email=self.service_account_email,
+            lock_tally_cells=True,
         )
         if style_requests:
             _with_retry(lambda: spreadsheet.batch_update({"requests": style_requests}))

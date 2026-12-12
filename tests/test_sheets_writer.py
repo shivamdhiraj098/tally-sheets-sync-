@@ -132,31 +132,63 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
         for r in all_style_reqs
     )
 
-    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Bills Receivable Col G notes,
-    #    and clears stale conditional rules!
+    # 5b. Protected Ranges lock ALL 9 tabs (warningOnly=False, only Remarks & Party Ledger!B3 unprotected!)
+    for title in COMPANY_TAB_ORDER:
+        prs = sheet.sheets[title]["protectedRanges"]
+        assert len(prs) == 1, f"Expected 1 protected range on {title}"
+        pr = prs[0]
+        assert pr["warningOnly"] is False
+        assert pr["editors"]["users"] == ["tally-bot@test.iam.gserviceaccount.com"]
+        assert pr["editors"]["domainUsersCanEdit"] is False
+        if title in ("Dashboard", "P&L & Balance Sheet"):
+            assert "unprotectedRanges" not in pr
+        elif title == "Party Ledger":
+            assert len(pr["unprotectedRanges"]) == 1
+            rng = pr["unprotectedRanges"][0]
+            assert (rng["startRowIndex"], rng["endRowIndex"], rng["startColumnIndex"], rng["endColumnIndex"]) == (2, 3, 1, 2)
+        else:
+            assert len(pr["unprotectedRanges"]) >= 1
+
+    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Remarks across ALL entry tabs,
+    #    and clears stale conditional rules & stale Protected Ranges without duplication!
     cond_count_before = len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"])
     assert cond_count_before > 0
     sheet.cell_overrides["'Party Ledger'!B3"] = [["HDFC Bank"]]
+    sheet.cell_overrides["'Debtors (Receivables)'!A2:A"] = [["Newbey Tractors"], ["Old Farm Traders"]]
+    sheet.cell_overrides["'Debtors (Receivables)'!M2:M"] = [["promised Friday"], ["legal notice"]]
     sheet.cell_overrides["'Bills Receivable'!B1:G"] = [
         ["Banner", "", "", "", "", ""],
         ["Ref. No.", "Party's Name", "Pending Amount", "Due on", "Overdue by days", "Remarks / Follow-up"],
         ["", "Newbey Tractors", "", "", "", "anuj"],
         ["INV-001", "", 400000.0, "2026-12-01", 0, "call Monday"],
     ]
+    sheet.cell_overrides["'Creditors (Payables)'!A2:A"] = [["Steel Corp India"]]
+    sheet.cell_overrides["'Creditors (Payables)'!G2:G"] = [["pay next week"]]
+    sheet.cell_overrides["'Sales & Purchase'!A2:D"] = [["2026-11-01", "INV-001", "Sales", "Newbey Tractors"]]
+    sheet.cell_overrides["'Sales & Purchase'!H2:H"] = [["dispatched truck #4"]]
 
     stats2 = writer.sync_company("sheet-1", snapshot)
     assert stats2.api_calls < 10
     # User selection in B3 preserved!
     assert sheet.written_ranges["'Party Ledger'!A1:I6"][2][1] == "HDFC Bank"
-    # Staff remarks in Bills Receivable Col G preserved across sync!
+    # Staff remarks preserved across ALL entry tabs!
+    deb_key2 = [k for k in sheet.written_ranges if k.startswith("'Debtors (Receivables)'!")][0]
+    nt_deb = [r for r in sheet.written_ranges[deb_key2] if r[0] == "Newbey Tractors"][0]
+    assert nt_deb[12] == "promised Friday"
     br_key2 = [k for k in sheet.written_ranges if k.startswith("'Bills Receivable'!")][0]
     br_rows2 = sheet.written_ranges[br_key2]
     nt_header = [r for r in br_rows2 if r[2] == "Newbey Tractors"][0]
     nt_bill = [r for r in br_rows2 if r[1] == "INV-001"][0]
     assert nt_header[6] == "anuj"
     assert nt_bill[6] == "call Monday"
-    # Conditional format rules did NOT duplicate!
+    cred_key2 = [k for k in sheet.written_ranges if k.startswith("'Creditors (Payables)'!")][0]
+    assert [r for r in sheet.written_ranges[cred_key2] if r[0] == "Steel Corp India"][0][6] == "pay next week"
+    sp_key2 = [k for k in sheet.written_ranges if k.startswith("'Sales & Purchase'!")][0]
+    assert [r for r in sheet.written_ranges[sp_key2] if r[1] == "INV-001"][0][7] == "dispatched truck #4"
+    # Conditional format rules AND Protected Ranges did NOT duplicate!
     assert len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"]) == cond_count_before
+    for title in COMPANY_TAB_ORDER:
+        assert len(sheet.sheets[title]["protectedRanges"]) == 1
 
 
 def test_large_all_entries_chunking_stays_under_10_calls(tally_db):
@@ -181,8 +213,8 @@ def test_large_all_entries_chunking_stays_under_10_calls(tally_db):
     assert stats.api_calls < 10
     # 1 batch for small tabs + 2 chunk batches for 25,001 All Entries rows = 3 values_batch_update calls
     assert len(sheet.values_batch_calls) == 3
-    assert "'All Entries'!A1:K15000" in sheet.written_ranges
-    assert "'All Entries'!A15001:K25001" in sheet.written_ranges
+    assert "'All Entries'!A1:L15000" in sheet.written_ranges
+    assert "'All Entries'!A15001:L25001" in sheet.written_ranges
 
 
 def test_master_consolidated_sheet_payload(tally_db):
