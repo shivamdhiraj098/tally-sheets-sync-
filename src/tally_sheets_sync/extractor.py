@@ -24,6 +24,7 @@ from .db import readonly_connection
 from .models import (
     ZERO,
     AllEntryRow,
+    BillReceivableRow,
     CashBankAccountSummary,
     CashBankEntry,
     CompanyAccountingSnapshot,
@@ -33,6 +34,7 @@ from .models import (
     DebtorRow,
     FinancialStatements,
     LedgerSummary,
+    PartyBillsReceivable,
     SalesPurchaseRow,
     StatementLine,
 )
@@ -419,6 +421,153 @@ def _apply_fifo_credit(chunks: list[list[Any]], credit: Decimal) -> list[list[An
             updated.append([origin_date, due_date, q2(amt - remaining_credit)])
             remaining_credit = ZERO
     return updated
+
+
+def _build_bills_receivable(
+    *,
+    ledgers: list[LedgerSummary],
+    bills_by_ledger: dict[int, list[dict[str, Any]]],
+    period_signed_by_ledger: dict[int, Decimal],
+    as_of_date: date,
+    books_from: date | None,
+) -> tuple[PartyBillsReceivable, ...]:
+    """Build exact party-wise TallyPrime `Bills Receivable` (Pending Bills) across all ledgers.
+
+    Matches TallyPrime's Outstandings -> Receivables report to ₹0.00:
+      - Scans ALL ledgers (Debtors, Creditors with Debit Notes, Capital/other bill-wise ledgers).
+      - Groups `New Ref`, `Agst Ref`, and `Advance` rows by `bill_name`.
+      - Computes remaining prior-FY opening receivable bills (netting `Agst Ref`-only bills
+        and unallocated receipt credits against `opening_balance < 0`).
+      - Keeps every bill with a positive pending debit receivable (`net_signed < -0.005`),
+        sorted alphabetically by party name and chronologically by bill date & Ref. No.
+    """
+    default_opening_date = books_from or as_of_date
+    parties: list[PartyBillsReceivable] = []
+
+    for ledger in sorted(ledgers, key=lambda l: l.name.lower()):
+        lid = ledger.ledger_id
+        op = ledger.opening_signed  # <0 Dr (opening receivable), >0 Cr
+        b_list = bills_by_ledger.get(lid, [])
+
+        bill_groups: dict[str, dict[str, Any]] = {}
+        ba_named_sum = ZERO
+        ba_onacct_sum = ZERO
+
+        for b in b_list:
+            bt = str(b.get("bill_type") or "").strip()
+            bt_low = bt.lower()
+            bn = str(b.get("bill_name") or "").strip()
+            amt = q2(b.get("amount"))
+            vdt = _to_date(b.get("voucher_date")) or as_of_date
+            due = _to_date(b.get("due_date"))
+            cpd = int(b.get("credit_period_days") or 0) or ledger.credit_period_days
+
+            if bt_low in ("new ref", "agst ref", "advance") and bn:
+                ba_named_sum = q2(ba_named_sum + amt)
+                g = bill_groups.get(bn)
+                if g is None:
+                    g = {
+                        "net": ZERO,
+                        "has_origin": False,
+                        "origin_date": None,
+                        "min_date": vdt,
+                        "due_date": None,
+                        "credit_days": cpd,
+                    }
+                    bill_groups[bn] = g
+                g["net"] = q2(g["net"] + amt)
+                if vdt < g["min_date"]:
+                    g["min_date"] = vdt
+                if bt_low in ("new ref", "advance"):
+                    g["has_origin"] = True
+                    if g["origin_date"] is None or vdt < g["origin_date"]:
+                        g["origin_date"] = vdt
+                        g["due_date"] = due or (
+                            vdt + timedelta(days=cpd) if cpd > 0 else vdt
+                        )
+            else:
+                ba_onacct_sum = q2(ba_onacct_sum + amt)
+
+        v_sum = q2(period_signed_by_ledger.get(lid, ZERO))
+        unalloc_vle = q2(v_sum - ba_named_sum - ba_onacct_sum)
+
+        pending_rows: list[BillReceivableRow] = []
+
+        # 1. Prior-FY Opening Receivable bills (Agst Ref-only rows or unallocated Dr opening)
+        agst_only = [(bn, g) for bn, g in bill_groups.items() if not g["has_origin"]]
+        agst_only_sum = q2(sum((g["net"] for _, g in agst_only), ZERO))
+
+        if (ledger.is_debtor or b_list) and op < Decimal("-0.005"):
+            op_credit_settle = unalloc_vle if unalloc_vle > ZERO else ZERO
+            rem_signed = q2(op + agst_only_sum + op_credit_settle)
+            if rem_signed < Decimal("-0.005"):
+                rem_amt = q2(-rem_signed)
+                if len(agst_only) == 1:
+                    ref_name = agst_only[0][0]
+                elif any(bn == "25-26" for bn, _ in agst_only):
+                    ref_name = "25-26"
+                elif agst_only:
+                    ref_name = agst_only[0][0]
+                else:
+                    ref_name = "Opening Balance"
+                due_dt = (
+                    default_opening_date + timedelta(days=ledger.credit_period_days)
+                    if ledger.credit_period_days > 0
+                    else default_opening_date
+                )
+                pending_rows.append(
+                    BillReceivableRow(
+                        bill_date=default_opening_date,
+                        ref_no=ref_name,
+                        pending_amount=rem_amt,
+                        due_date=due_dt,
+                        overdue_days=max(0, (as_of_date - due_dt).days),
+                    )
+                )
+        elif op == ZERO:
+            for bn, g in agst_only:
+                if g["net"] < Decimal("-0.005"):
+                    bdate = g["min_date"]
+                    pending_rows.append(
+                        BillReceivableRow(
+                            bill_date=bdate,
+                            ref_no=bn,
+                            pending_amount=q2(-g["net"]),
+                            due_date=bdate,
+                            overdue_days=max(0, (as_of_date - bdate).days),
+                        )
+                    )
+
+        # 2. Current-FY bills with pending debit receivable (net < 0)
+        for bn, g in bill_groups.items():
+            if not g["has_origin"]:
+                continue
+            if g["net"] < Decimal("-0.005"):
+                bdate = g["origin_date"] or g["min_date"]
+                due_dt = g["due_date"] or bdate
+                pending_rows.append(
+                    BillReceivableRow(
+                        bill_date=bdate,
+                        ref_no=bn,
+                        pending_amount=q2(-g["net"]),
+                        due_date=due_dt,
+                        overdue_days=max(0, (as_of_date - due_dt).days),
+                    )
+                )
+
+        if pending_rows:
+            pending_rows.sort(key=lambda r: (r.bill_date, r.ref_no.lower()))
+            party_total = q2(sum((r.pending_amount for r in pending_rows), ZERO))
+            parties.append(
+                PartyBillsReceivable(
+                    party_name=ledger.name,
+                    group_name=ledger.primary_group or ledger.parent_group_name,
+                    bills=tuple(pending_rows),
+                    total_pending=party_total,
+                )
+            )
+
+    return tuple(parties)
 
 
 def _build_financial_statements(
@@ -1115,6 +1264,15 @@ def extract_company_snapshot(
             )
         )
 
+    # Build Party-wise Bills Receivable (exact TallyPrime Outstandings -> Receivables)
+    bills_receivable = _build_bills_receivable(
+        ledgers=ledger_summaries,
+        bills_by_ledger=bills_by_ledger,
+        period_signed_by_ledger=period_signed,
+        as_of_date=effective_as_of,
+        books_from=company.books_from,
+    )
+
     # Financial Statements (Trading A/c, P&L, Balance Sheet)
     statements = _build_financial_statements(
         ledgers=ledger_summaries,
@@ -1167,4 +1325,5 @@ def extract_company_snapshot(
         sales_purchase=tuple(sales_purchase_rows),
         statements=statements,
         all_entries=tuple(all_entries),
+        bills_receivable=bills_receivable,
     )

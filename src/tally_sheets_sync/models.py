@@ -229,6 +229,27 @@ class DashboardKPIs:
 
 
 @dataclass(frozen=True)
+class BillReceivableRow:
+    """Single pending bill row in TallyPrime's `Bills Receivable` report."""
+
+    bill_date: date
+    ref_no: str
+    pending_amount: Decimal
+    due_date: date
+    overdue_days: int
+
+
+@dataclass(frozen=True)
+class PartyBillsReceivable:
+    """All pending receivable bills grouped under one party (matches Tally Bills Receivable)."""
+
+    party_name: str
+    group_name: str
+    bills: tuple[BillReceivableRow, ...]
+    total_pending: Decimal
+
+
+@dataclass(frozen=True)
 class CompanyAccountingSnapshot:
     """Complete extracted accounting data for one company ready for Google Sheets."""
 
@@ -244,3 +265,4 @@ class CompanyAccountingSnapshot:
     sales_purchase: tuple[SalesPurchaseRow, ...]
     statements: FinancialStatements
     all_entries: tuple[AllEntryRow, ...] = field(default_factory=tuple)
+    bills_receivable: tuple[PartyBillsReceivable, ...] = field(default_factory=tuple)

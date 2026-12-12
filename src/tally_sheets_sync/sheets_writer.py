@@ -26,6 +26,7 @@ from .sheet_payloads import (
     a1_col,
     build_company_workbook_payload,
     build_master_workbook_payload,
+    parse_existing_bill_remarks,
     quote_sheet_name,
     serialize_grid,
 )
@@ -162,24 +163,38 @@ class GoogleSheetsWriter:
             s["properties"]["title"]: s for s in meta.get("sheets", [])
         }
 
-        # Preserve user's currently selected party in `Party Ledger!B3` if tab already exists
+        # Preserve user's currently selected party (`Party Ledger!B3`) AND any staff follow-up
+        # notes in `Bills Receivable` Col G in ONE single values_batch_get call!
         selected_party: str | None = None
+        preserved_bill_remarks: dict[tuple[str, str], str] = {}
+        preserve_ranges: list[str] = []
         if "Party Ledger" in existing_sheets:
+            preserve_ranges.append("'Party Ledger'!B3")
+        if "Bills Receivable" in existing_sheets:
+            preserve_ranges.append("'Bills Receivable'!B1:G")
+
+        if preserve_ranges:
             try:
-                res = _with_retry(
-                    lambda: spreadsheet.values_get("'Party Ledger'!B3")
+                batch_res = _with_retry(
+                    lambda: spreadsheet.values_batch_get(preserve_ranges)
                 )
                 api_calls += 1
-                vals = res.get("values") or []
-                if vals and vals[0]:
-                    selected_party = str(vals[0][0]).strip() or None
+                for req_rng, vr in zip(preserve_ranges, batch_res.get("valueRanges", [])):
+                    vals = vr.get("values") or []
+                    if req_rng.startswith("'Party Ledger'"):
+                        if vals and vals[0]:
+                            selected_party = str(vals[0][0]).strip() or None
+                    elif req_rng.startswith("'Bills Receivable'"):
+                        preserved_bill_remarks = parse_existing_bill_remarks(vals)
             except APIError:
                 selected_party = None
+                preserved_bill_remarks = {}
 
         tabs = build_company_workbook_payload(
             snapshot,
             selected_party=selected_party,
             party_ledger_min_rows=self.party_ledger_min_rows,
+            preserved_bill_remarks=preserved_bill_remarks,
         )
 
         extra_calls, total_rows = self._write_workbook_tabs(

@@ -55,8 +55,25 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
 
     # 2. Strictly < 10 Google Sheets API calls (typically 5-6 total including reads!)
     assert stats.api_calls < 10
-    assert stats.tabs_updated == 8
-    assert len(sheet.values_batch_calls) == 1  # ALL 8 tabs written in 1 values_batch_update!
+    assert stats.tabs_updated == 9
+    assert len(sheet.values_batch_calls) == 1  # ALL 9 tabs written in 1 values_batch_update!
+
+    # 2b. Bills Receivable tab has exact Tally columns, party subtotal, Grand Total, and overdue formula
+    br_key = [k for k in sheet.written_ranges if k.startswith("'Bills Receivable'!")][0]
+    br_rows = sheet.written_ranges[br_key]
+    assert br_rows[1] == [
+        "Date",
+        "Ref. No.",
+        "Party's Name",
+        "Pending Amount",
+        "Due on",
+        "Overdue by days",
+        "Remarks / Follow-up",
+    ]
+    assert any(r[2] == "Newbey Tractors" for r in br_rows)
+    assert any(r[1] == "INV-001" and r[3] == 400000.0 for r in br_rows)
+    assert br_rows[-1][2].startswith("GRAND TOTAL")
+    assert "=SUMIF(" in br_rows[-1][3]
 
     # 3. Party Ledger has native FILTER, SUMIF, SCAN formulas on clean non-overlapping ranges
     assert "'Party Ledger'!A1:I6" in sheet.written_ranges
@@ -115,15 +132,29 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
         for r in all_style_reqs
     )
 
-    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice & clears stale conditional rules!
+    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Bills Receivable Col G notes,
+    #    and clears stale conditional rules!
     cond_count_before = len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"])
     assert cond_count_before > 0
     sheet.cell_overrides["'Party Ledger'!B3"] = [["HDFC Bank"]]
+    sheet.cell_overrides["'Bills Receivable'!B1:G"] = [
+        ["Banner", "", "", "", "", ""],
+        ["Ref. No.", "Party's Name", "Pending Amount", "Due on", "Overdue by days", "Remarks / Follow-up"],
+        ["", "Newbey Tractors", "", "", "", "anuj"],
+        ["INV-001", "", 400000.0, "2026-12-01", 0, "call Monday"],
+    ]
 
     stats2 = writer.sync_company("sheet-1", snapshot)
     assert stats2.api_calls < 10
     # User selection in B3 preserved!
     assert sheet.written_ranges["'Party Ledger'!A1:I6"][2][1] == "HDFC Bank"
+    # Staff remarks in Bills Receivable Col G preserved across sync!
+    br_key2 = [k for k in sheet.written_ranges if k.startswith("'Bills Receivable'!")][0]
+    br_rows2 = sheet.written_ranges[br_key2]
+    nt_header = [r for r in br_rows2 if r[2] == "Newbey Tractors"][0]
+    nt_bill = [r for r in br_rows2 if r[1] == "INV-001"][0]
+    assert nt_header[6] == "anuj"
+    assert nt_bill[6] == "call Monday"
     # Conditional format rules did NOT duplicate!
     assert len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"]) == cond_count_before
 

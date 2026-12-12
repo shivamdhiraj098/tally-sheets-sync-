@@ -396,6 +396,8 @@ def build_formatting_requests(
             _style_dashboard(requests, sid, tab)
         elif kind == "debtors":
             _style_debtors(requests, sid, tab)
+        elif kind == "bills_receivable":
+            _style_bills_receivable(requests, sid, tab)
         elif kind == "party_ledger":
             _style_party_ledger(requests, sid, tab)
         elif kind == "cash_bank":
@@ -532,6 +534,93 @@ def _style_debtors(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> Non
     widths = _estimate_column_widths(tab, 12)
     widths[0] = max(widths[0], 230)
     reqs.extend(_column_width_reqs(sid, widths))
+
+
+def _style_bills_receivable(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:
+    end_row = len(tab.rows)
+    party_rows: list[int] = tab.meta["party_header_rows"]
+    subtotal_rows: list[int] = tab.meta["subtotal_rows"]
+    grand_total_row: int | None = tab.meta["grand_total_row"]
+
+    # Row 1: Dark navy banner (merged A1:G1)
+    reqs.append(_merge_req(sid, 0, 1, 0, 7))
+    reqs.append(_navy_header_req(sid, 0, 0, 7, font_size=12))
+    reqs.append(_set_row_height_req(sid, 0, 34))
+
+    # Row 2: Dark navy column headers (frozen with Row 1)
+    reqs.append(_navy_header_req(sid, 1, 0, 7, font_size=10))
+    reqs.append(_set_row_height_req(sid, 1, 28))
+
+    # Column number/date formats across rows 3..end_row
+    reqs.append(_number_format_req(sid, 2, end_row, 0, 1, DATE_FORMAT, num_type="DATE", align="CENTER"))
+    reqs.append(_number_format_req(sid, 2, end_row, 3, 4, INR_FORMAT))
+    reqs.append(_number_format_req(sid, 2, end_row, 4, 5, DATE_FORMAT, num_type="DATE", align="CENTER"))
+    reqs.append(_number_format_req(sid, 2, end_row, 5, 6, INT_FORMAT, align="CENTER"))
+    reqs.append(_borders_req(sid, 1, end_row, 0, 7))
+
+    # Highlight each Party header row cleanly (soft blue/slate bold)
+    for pr in party_rows:
+        reqs.append(
+            _repeat_cell(
+                sid,
+                pr - 1,
+                pr,
+                0,
+                7,
+                {
+                    "backgroundColor": SOFT_BLUE_BG,
+                    "textFormat": {"bold": True, "foregroundColor": DARK_TEXT, "fontSize": 10},
+                },
+                "userEnteredFormat(backgroundColor,textFormat)",
+            )
+        )
+
+    # Highlight each Party subtotal row cleanly
+    for sr in subtotal_rows:
+        reqs.append(
+            _repeat_cell(
+                sid,
+                sr - 1,
+                sr,
+                0,
+                7,
+                {
+                    "backgroundColor": LIGHT_SLATE_BG,
+                    "textFormat": {"bold": True, "foregroundColor": DARK_TEXT, "fontSize": 10},
+                },
+                "userEnteredFormat(backgroundColor,textFormat)",
+            )
+        )
+
+    if grand_total_row:
+        reqs.extend(_total_row_req(sid, grand_total_row - 1, 0, 7))
+
+    # Overdue by days (Col F, 0-based col 5): >90 red, 31-90 amber, 0-30 green (never colors blank header/subtotal cells)
+    data_end = (grand_total_row - 1) if grand_total_row else end_row
+    reqs.append(_cond_rule_number(sid, 2, data_end, 5, 6, "NUMBER_GREATER", "90", RED_BG, RED_FG, bold=True, index=0))
+    reqs.append(_cond_rule_number(sid, 2, data_end, 5, 6, "NUMBER_GREATER", "30", AMBER_BG, AMBER_FG, bold=True, index=1))
+    reqs.append(
+        {
+            "addConditionalFormatRule": {
+                "index": 2,
+                "rule": {
+                    "ranges": [_grid_range(sid, 2, data_end, 5, 6)],
+                    "booleanRule": {
+                        "condition": {
+                            "type": "NUMBER_BETWEEN",
+                            "values": [{"userEnteredValue": "0"}, {"userEnteredValue": "30"}],
+                        },
+                        "format": {
+                            "backgroundColor": GREEN_BG,
+                            "textFormat": {"foregroundColor": GREEN_FG, "bold": False},
+                        },
+                    },
+                },
+            }
+        }
+    )
+
+    reqs.extend(_column_width_reqs(sid, [110, 145, 290, 155, 110, 125, 200]))
 
 
 def _style_party_ledger(reqs: list[dict[str, Any]], sid: int, tab: TabPayload) -> None:

@@ -223,6 +223,15 @@ class FakeSpreadsheet:
             return {"values": self.cell_overrides[range_name]}
         return {"values": []}
 
+    def values_batch_get(self, ranges: list[str]) -> dict[str, Any]:
+        self.values_get_calls.extend(ranges)
+        return {
+            "valueRanges": [
+                {"range": rng, "values": self.cell_overrides.get(rng, [])}
+                for rng in ranges
+            ]
+        }
+
     def batch_update(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self.writable:
             raise PermissionError("403 PERMISSION_DENIED: The caller does not have permission")

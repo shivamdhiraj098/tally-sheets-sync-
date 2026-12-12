@@ -17,6 +17,7 @@ from .models import ZERO, CompanyAccountingSnapshot
 COMPANY_TAB_ORDER: tuple[str, ...] = (
     "Dashboard",
     "Debtors (Receivables)",
+    "Bills Receivable",
     "Party Ledger",
     "Cash & Bank Book",
     "Creditors (Payables)",
@@ -307,6 +308,145 @@ def _build_debtors_tab(snapshot: CompanyAccountingSnapshot) -> TabPayload:
             "data_start_row": 2,
             "data_end_row": data_end_row,
             "total_row": len(rows) if snapshot.debtors else None,
+        },
+    )
+
+
+def parse_existing_bill_remarks(raw_rows: list[list[Any]]) -> dict[tuple[str, str], str]:
+    """Extract user-entered Remarks (Col G) from an existing `Bills Receivable` tab (B1:G).
+
+    Preserves staff follow-up notes (e.g., collector name 'anuj' next to a Party Name,
+    or per-bill remarks) across automatic 60-second syncs.
+    Expected input range is `'Bills Receivable'!B1:G` (0=Ref No, 1=Party Name, 5=Remarks).
+    """
+    remarks: dict[tuple[str, str], str] = {}
+    current_party = ""
+    for r_idx, row in enumerate(raw_rows):
+        if r_idx < 2:
+            # Skip Row 1 title banner & Row 2 column headers
+            continue
+        ref_no = str(row[0]).strip() if len(row) > 0 and row[0] is not None else ""
+        party_cell = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+        remark = str(row[5]).strip() if len(row) > 5 and row[5] is not None else ""
+
+        if party_cell and not ref_no:
+            if party_cell.startswith("Total — ") or party_cell.startswith("GRAND TOTAL"):
+                continue
+            current_party = party_cell
+            if remark:
+                remarks[(current_party.lower(), "__PARTY__")] = remark
+        elif ref_no and current_party and remark:
+            remarks[(current_party.lower(), ref_no.lower())] = remark
+    return remarks
+
+
+def _build_bills_receivable_tab(
+    snapshot: CompanyAccountingSnapshot,
+    *,
+    preserved_remarks: dict[tuple[str, str], str] | None = None,
+) -> TabPayload:
+    remarks_map = preserved_remarks or {}
+    period_start = snapshot.company.books_from.strftime("%d-%b-%y") if snapshot.company.books_from else snapshot.financial_year
+    as_of_str = snapshot.as_of_date.strftime("%d-%b-%y")
+
+    rows: list[list[Any]] = [
+        [
+            f"BILLS RECEIVABLE (PENDING BILLS) — {snapshot.company.name} ({period_start} to {as_of_str})",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ],
+        [
+            "Date",
+            "Ref. No.",
+            "Party's Name",
+            "Pending Amount",
+            "Due on",
+            "Overdue by days",
+            "Remarks / Follow-up",
+        ],
+    ]
+
+    party_header_rows: list[int] = []  # 1-based row numbers
+    subtotal_rows: list[int] = []
+    bill_row_indices: list[int] = []
+    total_bills = 0
+
+    if snapshot.bills_receivable:
+        for group in snapshot.bills_receivable:
+            party_remark = remarks_map.get((group.party_name.lower(), "__PARTY__"), "")
+            # Party group header row (matches Tally format: Party's Name in Col C, Remarks in Col G)
+            party_row_1based = len(rows) + 1
+            party_header_rows.append(party_row_1based)
+            rows.append(["", "", group.party_name, "", "", "", party_remark])
+
+            first_bill_r = len(rows) + 1
+            for bill in group.bills:
+                bill_r = len(rows) + 1
+                bill_row_indices.append(bill_r)
+                total_bills += 1
+                bill_remark = remarks_map.get((group.party_name.lower(), bill.ref_no.lower()), "")
+                rows.append(
+                    [
+                        bill.bill_date,
+                        bill.ref_no,
+                        "",
+                        bill.pending_amount,
+                        bill.due_date,
+                        Formula(f"=MAX(0, TODAY()-E{bill_r})"),
+                        bill_remark,
+                    ]
+                )
+            last_bill_r = len(rows)
+
+            # Party subtotal row
+            sub_r = len(rows) + 1
+            subtotal_rows.append(sub_r)
+            rows.append(
+                [
+                    "",
+                    "",
+                    f"Total — {group.party_name}",
+                    Formula(f"=SUM(D{first_bill_r}:D{last_bill_r})"),
+                    "",
+                    "",
+                    "",
+                ]
+            )
+
+        last_body_row = len(rows)
+        grand_total_row = last_body_row + 1
+        # Sum ONLY actual bill rows (non-blank Ref. No. in Col B) so party subtotals are never double-counted
+        rows.append(
+            [
+                "",
+                "",
+                f"GRAND TOTAL ({len(snapshot.bills_receivable)} Parties | {total_bills} Pending Bills)",
+                Formula(f'=SUMIF(B3:B{last_body_row}, "<>", D3:D{last_body_row})'),
+                "",
+                "",
+                "",
+            ]
+        )
+    else:
+        rows.append(["", "", "No pending bills receivable", ZERO, "", "", ""])
+        grand_total_row = None
+
+    return TabPayload(
+        title="Bills Receivable",
+        rows=rows,
+        col_count=7,
+        min_row_count=max(25, len(rows) + 5),
+        frozen_rows=2,
+        meta={
+            "kind": "bills_receivable",
+            "party_header_rows": party_header_rows,
+            "subtotal_rows": subtotal_rows,
+            "grand_total_row": grand_total_row,
+            "total_bills": total_bills,
         },
     )
 
@@ -944,11 +1084,16 @@ def build_company_workbook_payload(
     *,
     selected_party: str | None = None,
     party_ledger_min_rows: int = 200,
+    preserved_bill_remarks: dict[tuple[str, str], str] | None = None,
 ) -> list[TabPayload]:
-    """Build all 8 formatted tab payloads for a single company Google Sheet."""
+    """Build all 9 formatted tab payloads for a single company Google Sheet."""
     return [
         _build_dashboard_tab(snapshot),
         _build_debtors_tab(snapshot),
+        _build_bills_receivable_tab(
+            snapshot,
+            preserved_remarks=preserved_bill_remarks,
+        ),
         _build_party_ledger_tab(
             snapshot,
             selected_party=selected_party,

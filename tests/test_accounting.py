@@ -606,3 +606,100 @@ def test_large_company_6500_vouchers_20000_entries_performance(tally_db):
     assert snap.kpis.total_receivables == Decimal("7670000.00")
     assert snap.statements.is_tallied is True
     assert snap.statements.tally_difference == Decimal("0.00")
+
+
+def test_bills_receivable_exact_tally_rules_advance_opening_and_creditor_debit(tally_db):
+    """Verify Bills Receivable handles New Ref, Agst Ref, Advance, opening bills, and Creditor debit bills."""
+    seed_engine, ro_engine = tally_db
+    with seed_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO companies (id, guid, name, books_from, is_active) "
+                "VALUES (1, 'g-br', 'Bills Co', '2026-04-01', TRUE)"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO ledgers (id, company_id, name, primary_group, nature, is_debtor, is_creditor, is_revenue, affects_gross_profit, opening_balance)
+                VALUES
+                    (1, 1, 'Alpha Tractors', 'Sundry Debtors', 'Assets', TRUE, FALSE, FALSE, FALSE, -150000),
+                    (2, 1, 'Beta Advance Co', 'Sundry Debtors', 'Assets', TRUE, FALSE, FALSE, FALSE, 0),
+                    (3, 1, 'Gamma Supplier', 'Sundry Creditors', 'Liabilities', FALSE, TRUE, FALSE, FALSE, 50000),
+                    (4, 1, 'Sales', 'Sales Accounts', 'Income', FALSE, FALSE, TRUE, TRUE, 0),
+                    (5, 1, 'Bank', 'Bank Accounts', 'Assets', FALSE, FALSE, FALSE, FALSE, 100000)
+                """
+            )
+        )
+        # V1: Alpha partial receipt ₹50k Agst Ref '25-26' -> leaves ₹1,00,000 pending on '25-26'
+        # V2: Alpha new sale ₹2,35,000 New Ref 'KAI/353'
+        # V3: Beta Advance receipt ₹2,00,000 Advance 'KAI/81'
+        # V4: Beta Sales ₹2,00,000 Agst Ref 'KAI/81' -> fully settled (0 pending!)
+        # V5: Gamma Supplier Debit Note ₹9,180 New Ref 'SMS/5300' -> receivable debit bill on a Creditor!
+        vouchers = [
+            (1, "2026-05-23", "Receipt", "Alpha Tractors", 50000),
+            (2, "2026-10-30", "Sales", "Alpha Tractors", 235000),
+            (3, "2026-04-25", "Receipt", "Beta Advance Co", 200000),
+            (4, "2026-05-11", "Sales", "Beta Advance Co", 200000),
+            (5, "2026-11-06", "Debit Note", "Gamma Supplier", 9180),
+        ]
+        for vid, vdt, vt, party, amt in vouchers:
+            conn.execute(
+                text(
+                    "INSERT INTO vouchers (id, company_id, voucher_date, voucher_type, base_voucher_type, "
+                    "voucher_number, party_ledger_name, total_amount, is_cancelled, is_optional, is_deleted) "
+                    "VALUES (:id, 1, :dt, :vt, :vt, :vno, :p, :amt, FALSE, FALSE, FALSE)"
+                ),
+                {"id": vid, "dt": vdt, "vt": vt, "vno": f"V{vid}", "p": party, "amt": amt},
+            )
+        vles = [
+            (1, 1, "2026-05-23", 5, "Bank", -50000, 50000, 0),
+            (2, 1, "2026-05-23", 1, "Alpha Tractors", 50000, 0, 50000),
+            (3, 2, "2026-10-30", 1, "Alpha Tractors", -235000, 235000, 0),
+            (4, 2, "2026-10-30", 4, "Sales", 235000, 0, 235000),
+            (5, 3, "2026-04-25", 5, "Bank", -200000, 200000, 0),
+            (6, 3, "2026-04-25", 2, "Beta Advance Co", 200000, 0, 200000),
+            (7, 4, "2026-05-11", 2, "Beta Advance Co", -200000, 200000, 0),
+            (8, 4, "2026-05-11", 4, "Sales", 200000, 0, 200000),
+            (9, 5, "2026-11-06", 3, "Gamma Supplier", -9180, 9180, 0),
+            (10, 5, "2026-11-06", 4, "Sales", 9180, 0, 9180),
+        ]
+        for eid, vid, dt, lid, lname, amt, dr, cr in vles:
+            conn.execute(
+                text(
+                    "INSERT INTO voucher_ledger_entries (id, company_id, voucher_id, voucher_date, ledger_id, ledger_name, amount, debit_amount, credit_amount) "
+                    "VALUES (:id, 1, :vid, :dt, :lid, :ln, :amt, :dr, :cr)"
+                ),
+                {"id": eid, "vid": vid, "dt": dt, "lid": lid, "ln": lname, "amt": amt, "dr": dr, "cr": cr},
+            )
+        bas = [
+            (1, 1, 2, 1, "2026-05-23", "25-26", "Agst Ref", 50000, "2026-05-23"),
+            (2, 2, 3, 1, "2026-10-30", "KAI/353", "New Ref", -235000, "2026-10-30"),
+            (3, 3, 6, 2, "2026-04-25", "KAI/81", "Advance", 200000, "2026-04-25"),
+            (4, 4, 7, 2, "2026-05-11", "KAI/81", "Agst Ref", -200000, "2026-05-11"),
+            (5, 5, 9, 3, "2026-11-06", "SMS/5300", "New Ref", -9180, "2026-11-06"),
+        ]
+        for bid, vid, eid, lid, dt, bname, btype, amt, due in bas:
+            conn.execute(
+                text(
+                    "INSERT INTO bill_allocations (id, company_id, voucher_id, ledger_entry_id, ledger_id, voucher_date, bill_name, bill_type, amount, due_date) "
+                    "VALUES (:id, 1, :vid, :eid, :lid, :dt, :bn, :bt, :amt, :due)"
+                ),
+                {"id": bid, "vid": vid, "eid": eid, "lid": lid, "dt": dt, "bn": bname, "bt": btype, "amt": amt, "due": due},
+            )
+
+    comp = fetch_companies(ro_engine)[0]
+    snap = extract_company_snapshot(ro_engine, comp, as_of_date=date(2026, 12, 11))
+
+    br_by_party = {p.party_name: p for p in snap.bills_receivable}
+    # Beta Advance Co settled completely via Advance + Agst Ref -> NOT in Bills Receivable!
+    assert "Beta Advance Co" not in br_by_party
+    # Alpha Tractors has '25-26' (₹1,00,000) + 'KAI/353' (₹2,35,000, 42 days overdue) = ₹3,35,000
+    assert br_by_party["Alpha Tractors"].total_pending == Decimal("335000.00")
+    refs = {b.ref_no: b for b in br_by_party["Alpha Tractors"].bills}
+    assert refs["25-26"].pending_amount == Decimal("100000.00")
+    assert refs["KAI/353"].pending_amount == Decimal("235000.00")
+    assert refs["KAI/353"].overdue_days == 42
+    # Creditor Debit Note bill appears in Bills Receivable (matches TallyPrime!)
+    assert br_by_party["Gamma Supplier"].total_pending == Decimal("9180.00")
+    assert br_by_party["Gamma Supplier"].bills[0].ref_no == "SMS/5300"
