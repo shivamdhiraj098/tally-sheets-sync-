@@ -411,7 +411,7 @@ def build_formatting_requests(
     existing_merges: dict[str, list[dict[str, Any]]] | None = None,
     existing_protected_range_ids: dict[str, list[int]] | None = None,
     service_account_email: str | None = None,
-    lock_tally_cells: bool = True,
+    lock_tally_cells: bool = False,
 ) -> list[dict[str, Any]]:
     """Build all Google Sheets API v4 styling, validation, width, protection & conditional requests."""
     requests: list[dict[str, Any]] = []

@@ -517,8 +517,7 @@ class GoogleSheetsWriter:
             api_calls += 1
 
         # Step D: Apply ALL formatting, number formats, borders, column widths, data validation,
-        # sheet-level Protected Ranges (locking Tally data, allowing only Remarks & Party Ledger!B3)
-        # & conditional rules across the entire workbook in ONE single batch_update call!
+        # stale lock cleanup & conditional rules across the entire workbook in ONE batch_update call!
         style_requests = build_formatting_requests(
             tabs=tabs,
             sheet_id_by_title=sheet_id_by_title,
@@ -526,7 +525,7 @@ class GoogleSheetsWriter:
             existing_merges=merges_by_title,
             existing_protected_range_ids=protected_ids_by_title,
             service_account_email=self.service_account_email,
-            lock_tally_cells=True,
+            lock_tally_cells=False,
         )
         if style_requests:
             _with_retry(lambda: spreadsheet.batch_update({"requests": style_requests}))

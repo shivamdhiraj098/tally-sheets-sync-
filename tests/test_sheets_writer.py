@@ -132,25 +132,21 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
         for r in all_style_reqs
     )
 
-    # 5b. Protected Ranges lock ALL 9 tabs (warningOnly=False, only Remarks & Party Ledger!B3 unprotected!)
+    # 5b. All 9 tabs are unlocked by default (no Protected Ranges added)
     for title in COMPANY_TAB_ORDER:
-        prs = sheet.sheets[title]["protectedRanges"]
-        assert len(prs) == 1, f"Expected 1 protected range on {title}"
-        pr = prs[0]
-        assert pr["warningOnly"] is False
-        assert pr["editors"]["users"] == ["tally-bot@test.iam.gserviceaccount.com"]
-        assert pr["editors"]["domainUsersCanEdit"] is False
-        if title in ("Dashboard", "P&L & Balance Sheet"):
-            assert "unprotectedRanges" not in pr
-        elif title == "Party Ledger":
-            assert len(pr["unprotectedRanges"]) == 1
-            rng = pr["unprotectedRanges"][0]
-            assert (rng["startRowIndex"], rng["endRowIndex"], rng["startColumnIndex"], rng["endColumnIndex"]) == (2, 3, 1, 2)
-        else:
-            assert len(pr["unprotectedRanges"]) >= 1
+        assert sheet.sheets[title]["protectedRanges"] == []
+
+    # Simulate a stale Tally Auto-Sync protected range from an older sync and verify it gets removed cleanly
+    sheet.sheets["Dashboard"]["protectedRanges"].append(
+        {
+            "protectedRangeId": 9999,
+            "description": "Tally Auto-Sync: Old lock",
+            "range": {"sheetId": sheet.sheets["Dashboard"]["properties"]["sheetId"]},
+        }
+    )
 
     # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Remarks across ALL entry tabs,
-    #    and clears stale conditional rules & stale Protected Ranges without duplication!
+    #    clears stale conditional rules & removes any stale Tally Auto-Sync locks!
     cond_count_before = len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"])
     assert cond_count_before > 0
     sheet.cell_overrides["'Party Ledger'!B3"] = [["HDFC Bank"]]
@@ -185,10 +181,10 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
     assert [r for r in sheet.written_ranges[cred_key2] if r[0] == "Steel Corp India"][0][6] == "pay next week"
     sp_key2 = [k for k in sheet.written_ranges if k.startswith("'Sales & Purchase'!")][0]
     assert [r for r in sheet.written_ranges[sp_key2] if r[1] == "INV-001"][0][7] == "dispatched truck #4"
-    # Conditional format rules AND Protected Ranges did NOT duplicate!
+    # Conditional format rules did NOT duplicate AND stale Protected Ranges were removed!
     assert len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"]) == cond_count_before
     for title in COMPANY_TAB_ORDER:
-        assert len(sheet.sheets[title]["protectedRanges"]) == 1
+        assert sheet.sheets[title]["protectedRanges"] == []
 
 
 def test_large_all_entries_chunking_stays_under_10_calls(tally_db):
