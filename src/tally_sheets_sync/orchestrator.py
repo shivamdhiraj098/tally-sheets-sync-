@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import signal
 import threading
@@ -409,6 +410,8 @@ class SyncOrchestrator:
                             skipped=skipped,
                             errors=errored + (1 if report.master_status == "ERROR" else 0),
                         )
+                    if synced > 0 or report.master_status == "SYNCED":
+                        gc.collect()
                 except Exception as exc:
                     logger.exception("Unhandled error in sync cycle #%d: %s", cycle, exc)
                     if health_status is not None:

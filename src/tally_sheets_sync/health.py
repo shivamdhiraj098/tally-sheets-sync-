@@ -60,8 +60,11 @@ def start_health_server(port: int, status: HealthStatus) -> ThreadingHTTPServer:
     """Start a daemon HTTP server on 0.0.0.0:<port> serving / and /health."""
 
     class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path not in ("/", "/health", "/healthz"):
+        def _clean_path(self) -> str:
+            return self.path.split("?", 1)[0]
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            if self._clean_path() not in ("/", "/health", "/healthz"):
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -69,6 +72,19 @@ def start_health_server(port: int, status: HealthStatus) -> ThreadingHTTPServer:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self._clean_path() not in ("/", "/health", "/healthz"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = json.dumps(status.snapshot()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(payload)
 

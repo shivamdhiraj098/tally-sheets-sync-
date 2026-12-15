@@ -180,6 +180,10 @@ def create_readonly_engine(database_url: str, *, connect_timeout: int = 15) -> E
             connect_args={
                 "prepare_threshold": None,
                 "connect_timeout": connect_timeout,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
             },
             future=True,
         )

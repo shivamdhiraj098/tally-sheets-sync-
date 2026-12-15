@@ -239,12 +239,15 @@ def test_health_endpoint_for_render():
     try:
         port = server.server_address[1]
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+        with opener.open(f"http://127.0.0.1:{port}/health?ping=1", timeout=5) as resp:
             assert resp.status == 200
             body = json.loads(resp.read().decode("utf-8"))
             assert body["status"] == "ok"
             assert body["interval_seconds"] == 60
             assert body["cycles"] == 3
+        head_req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="HEAD")
+        with opener.open(head_req, timeout=5) as hresp:
+            assert hresp.status == 200
     finally:
         server.shutdown()
         server.server_close()
