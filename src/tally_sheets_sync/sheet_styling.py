@@ -404,6 +404,45 @@ def _build_protection_request(
     return {"addProtectedRange": {"protectedRange": protected_range}}
 
 
+def _build_bills_receivable_filled_locks(
+    sid: int,
+    tab: TabPayload,
+    service_account_email: str | None,
+) -> list[dict[str, Any]]:
+    """Lock ONLY the filled Tally cells/columns on `Bills Receivable` (A1:F<end_row> and header G1:G2).
+
+    Leaves Col G (`G3:...` Remarks / Follow-up), all empty columns to the right (`H:J`+),
+    and all empty rows below the Grand Total completely UNLOCKED for editors!
+    """
+    end_row = max(len(tab.rows), 2)
+    editors_obj = {
+        "users": [service_account_email] if service_account_email else [],
+        "domainUsersCanEdit": False,
+    }
+    return [
+        {
+            "addProtectedRange": {
+                "protectedRange": {
+                    "range": _grid_range(sid, 0, end_row, 0, 6),  # A1:F<end_row> (all filled Tally columns)
+                    "description": f"{PROTECTED_RANGE_PREFIX} Bills Receivable filled Tally data (A1:F{end_row})",
+                    "warningOnly": False,
+                    "editors": editors_obj,
+                }
+            }
+        },
+        {
+            "addProtectedRange": {
+                "protectedRange": {
+                    "range": _grid_range(sid, 0, 2, 6, 7),  # G1:G2 (banner & Remarks header only)
+                    "description": f"{PROTECTED_RANGE_PREFIX} Bills Receivable Remarks header (G1:G2)",
+                    "warningOnly": False,
+                    "editors": editors_obj,
+                }
+            }
+        },
+    ]
+
+
 def build_formatting_requests(
     tabs: list[TabPayload],
     sheet_id_by_title: dict[str, int],
@@ -412,6 +451,7 @@ def build_formatting_requests(
     existing_protected_range_ids: dict[str, list[int]] | None = None,
     service_account_email: str | None = None,
     lock_tally_cells: bool = False,
+    lock_bills_receivable_filled: bool = True,
 ) -> list[dict[str, Any]]:
     """Build all Google Sheets API v4 styling, validation, width, protection & conditional requests."""
     requests: list[dict[str, Any]] = []
@@ -495,9 +535,14 @@ def build_formatting_requests(
         elif kind == "master_cash_bank":
             _style_master_cash_bank(requests, sid, tab)
 
-        # 4. Lock Tally-synced cells so colleagues can ONLY edit Remarks (and Party Ledger!B3 dropdown)
+        # 4. Lock ONLY the filled Tally columns on `Bills Receivable` (A1:F + G1:G2 header),
+        #    leaving Col G remarks, empty columns H..J+, empty bottom rows, and all other 8 tabs UNLOCKED!
         if lock_tally_cells:
             requests.append(_build_protection_request(sid, tab, service_account_email))
+        elif lock_bills_receivable_filled and kind == "bills_receivable":
+            requests.extend(
+                _build_bills_receivable_filled_locks(sid, tab, service_account_email)
+            )
 
     return requests
 

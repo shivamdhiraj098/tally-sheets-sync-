@@ -188,7 +188,9 @@ class GoogleSheetsWriter:
         if _col_count("Debtors (Receivables)") >= 13:
             named_ranges.append(("deb_keys", "'Debtors (Receivables)'!A2:A"))
             named_ranges.append(("deb_rem", "'Debtors (Receivables)'!M2:M"))
-        if _col_count("Bills Receivable") >= 7:
+        if _col_count("Bills Receivable") >= 10:
+            named_ranges.append(("br_all", "'Bills Receivable'!B1:J"))
+        elif _col_count("Bills Receivable") >= 7:
             named_ranges.append(("br_all", "'Bills Receivable'!B1:G"))
         if _col_count("Cash & Bank Book") >= 11:
             named_ranges.append(("cb_keys", "'Cash & Bank Book'!A1:D"))
@@ -225,12 +227,14 @@ class GoogleSheetsWriter:
                     fetched.get("cb_net", []),
                     fetched.get("cb_rem", []),
                 )
+                br_remarks, br_extra_headers = parse_existing_bill_remarks(fetched.get("br_all", []))
                 preserved_edits = PreservedSheetEdits(
                     selected_party=selected_party or None,
                     debtor_remarks=parse_party_column_remarks(
                         fetched.get("deb_keys", []), fetched.get("deb_rem", [])
                     ),
-                    bill_remarks=parse_existing_bill_remarks(fetched.get("br_all", [])),
+                    bill_remarks=br_remarks,
+                    bill_extra_headers=br_extra_headers,
                     cash_bank_acct_remarks=cb_acct_rem,
                     cash_bank_entry_remarks=cb_entry_rem,
                     creditor_remarks=parse_party_column_remarks(
@@ -517,7 +521,7 @@ class GoogleSheetsWriter:
             api_calls += 1
 
         # Step D: Apply ALL formatting, number formats, borders, column widths, data validation,
-        # stale lock cleanup & conditional rules across the entire workbook in ONE batch_update call!
+        # range locks ONLY on filled Bills Receivable cells (A1:F + G1:G2) & conditional rules!
         style_requests = build_formatting_requests(
             tabs=tabs,
             sheet_id_by_title=sheet_id_by_title,
@@ -526,6 +530,7 @@ class GoogleSheetsWriter:
             existing_protected_range_ids=protected_ids_by_title,
             service_account_email=self.service_account_email,
             lock_tally_cells=False,
+            lock_bills_receivable_filled=True,
         )
         if style_requests:
             _with_retry(lambda: spreadsheet.batch_update({"requests": style_requests}))

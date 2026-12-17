@@ -61,7 +61,7 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
     # 2b. Bills Receivable tab has exact Tally columns, party subtotal, Grand Total, and overdue formula
     br_key = [k for k in sheet.written_ranges if k.startswith("'Bills Receivable'!")][0]
     br_rows = sheet.written_ranges[br_key]
-    assert br_rows[1] == [
+    assert br_rows[1][:7] == [
         "Date",
         "Ref. No.",
         "Party's Name",
@@ -132,11 +132,31 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
         for r in all_style_reqs
     )
 
-    # 5b. All 9 tabs are unlocked by default (no Protected Ranges added)
+    # 5b. ONLY `Bills Receivable` has filled-cell range locks (A1:F<end> and G1:G2 header);
+    #     Col G3:, empty cols H..J+, empty bottom rows, AND all other 8 tabs stay 100% UNLOCKED!
     for title in COMPANY_TAB_ORDER:
-        assert sheet.sheets[title]["protectedRanges"] == []
+        prs = sheet.sheets[title]["protectedRanges"]
+        if title == "Bills Receivable":
+            assert len(prs) == 2
+            ranges = [
+                (
+                    p["range"]["startRowIndex"],
+                    p["range"]["endRowIndex"],
+                    p["range"]["startColumnIndex"],
+                    p["range"]["endColumnIndex"],
+                )
+                for p in prs
+            ]
+            assert (0, len(br_rows), 0, 6) in ranges  # A1:F<end_row> locked
+            assert (0, 2, 6, 7) in ranges            # G1:G2 header locked
+            for p in prs:
+                assert p["warningOnly"] is False
+                assert p["editors"]["users"] == ["tally-bot@test.iam.gserviceaccount.com"]
+                assert p["editors"]["domainUsersCanEdit"] is False
+        else:
+            assert prs == [], f"Expected {title} to remain completely unlocked"
 
-    # Simulate a stale Tally Auto-Sync protected range from an older sync and verify it gets removed cleanly
+    # Simulate a stale Tally Auto-Sync protected range on Dashboard and verify it gets removed cleanly
     sheet.sheets["Dashboard"]["protectedRanges"].append(
         {
             "protectedRangeId": 9999,
@@ -145,18 +165,18 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
         }
     )
 
-    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Remarks across ALL entry tabs,
-    #    clears stale conditional rules & removes any stale Tally Auto-Sync locks!
+    # 6. Steady-state re-sync preserves user's Party Ledger dropdown choice, Remarks across Cols G..J,
+    #    clears stale conditional rules & removes any stale locks without duplicating Bills Receivable locks!
     cond_count_before = len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"])
     assert cond_count_before > 0
     sheet.cell_overrides["'Party Ledger'!B3"] = [["HDFC Bank"]]
     sheet.cell_overrides["'Debtors (Receivables)'!A2:A"] = [["Newbey Tractors"], ["Old Farm Traders"]]
     sheet.cell_overrides["'Debtors (Receivables)'!M2:M"] = [["promised Friday"], ["legal notice"]]
-    sheet.cell_overrides["'Bills Receivable'!B1:G"] = [
-        ["Banner", "", "", "", "", ""],
-        ["Ref. No.", "Party's Name", "Pending Amount", "Due on", "Overdue by days", "Remarks / Follow-up"],
-        ["", "Newbey Tractors", "", "", "", "anuj"],
-        ["INV-001", "", 400000.0, "2026-12-01", 0, "call Monday"],
+    sheet.cell_overrides["'Bills Receivable'!B1:J"] = [
+        ["Banner", "", "", "", "", "", "", "", ""],
+        ["Ref. No.", "Party's Name", "Pending Amount", "Due on", "Overdue by days", "Remarks / Follow-up", "Collector", "", ""],
+        ["", "Newbey Tractors", "", "", "", "45", "anuj", "", ""],
+        ["INV-001", "", 400000.0, "2026-12-01", 0, "call Monday", "followup", "", ""],
     ]
     sheet.cell_overrides["'Creditors (Payables)'!A2:A"] = [["Steel Corp India"]]
     sheet.cell_overrides["'Creditors (Payables)'!G2:G"] = [["pay next week"]]
@@ -167,24 +187,28 @@ def test_company_sheet_tabs_formulas_styling_and_batch_efficiency(tally_db):
     assert stats2.api_calls < 10
     # User selection in B3 preserved!
     assert sheet.written_ranges["'Party Ledger'!A1:I6"][2][1] == "HDFC Bank"
-    # Staff remarks preserved across ALL entry tabs!
+    # Staff remarks preserved across Col G & extra open Col H (plus custom header H2)!
     deb_key2 = [k for k in sheet.written_ranges if k.startswith("'Debtors (Receivables)'!")][0]
     nt_deb = [r for r in sheet.written_ranges[deb_key2] if r[0] == "Newbey Tractors"][0]
     assert nt_deb[12] == "promised Friday"
     br_key2 = [k for k in sheet.written_ranges if k.startswith("'Bills Receivable'!")][0]
     br_rows2 = sheet.written_ranges[br_key2]
+    assert br_rows2[1][7] == "Collector"
     nt_header = [r for r in br_rows2 if r[2] == "Newbey Tractors"][0]
     nt_bill = [r for r in br_rows2 if r[1] == "INV-001"][0]
-    assert nt_header[6] == "anuj"
-    assert nt_bill[6] == "call Monday"
+    assert nt_header[6] == "45" and nt_header[7] == "anuj"
+    assert nt_bill[6] == "call Monday" and nt_bill[7] == "followup"
     cred_key2 = [k for k in sheet.written_ranges if k.startswith("'Creditors (Payables)'!")][0]
     assert [r for r in sheet.written_ranges[cred_key2] if r[0] == "Steel Corp India"][0][6] == "pay next week"
     sp_key2 = [k for k in sheet.written_ranges if k.startswith("'Sales & Purchase'!")][0]
     assert [r for r in sheet.written_ranges[sp_key2] if r[1] == "INV-001"][0][7] == "dispatched truck #4"
-    # Conditional format rules did NOT duplicate AND stale Protected Ranges were removed!
+    # Conditional format rules did NOT duplicate; ONLY Bills Receivable keeps its 2 range locks!
     assert len(sheet.sheets["Debtors (Receivables)"]["conditionalFormats"]) == cond_count_before
     for title in COMPANY_TAB_ORDER:
-        assert sheet.sheets[title]["protectedRanges"] == []
+        if title == "Bills Receivable":
+            assert len(sheet.sheets[title]["protectedRanges"]) == 2
+        else:
+            assert sheet.sheets[title]["protectedRanges"] == []
 
 
 def test_large_all_entries_chunking_stays_under_10_calls(tally_db):
